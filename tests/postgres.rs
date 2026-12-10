@@ -10,7 +10,8 @@ mod common;
 
 use common::*;
 use pg_faults::message::{BackendKind, TransactionStatus};
-use pg_faults::{CommitReply, CommitWatcher, Proxy, encode_message};
+use pg_faults::{Action, CommitReply, CommitWatcher, Matcher, Proxy, Rule, encode_message};
+use std::time::{Duration, Instant};
 
 struct Target {
     host_port: String,
@@ -56,21 +57,28 @@ macro_rules! target_or_skip {
     };
 }
 
-async fn connected(
-    t: &Target,
-) -> (
-    Client,
-    tokio::task::JoinHandle<Result<pg_faults::ConnectionStats, pg_faults::ProxyError>>,
-) {
+async fn connected(t: &Target) -> (Client, ProxyTask) {
+    connected_with(t, Vec::new()).await
+}
+
+type ProxyTask = tokio::task::JoinHandle<Result<pg_faults::ConnectionStats, pg_faults::ProxyError>>;
+
+async fn connected_with(t: &Target, rules: Vec<Rule>) -> (Client, ProxyTask) {
     let proxy = Proxy::bind("127.0.0.1:0", t.host_port.clone())
         .await
-        .unwrap();
+        .unwrap()
+        .with_rules(rules);
     let addr = proxy.local_addr().unwrap();
     let task = tokio::spawn(async move { proxy.accept_one().await });
     let mut client = Client::connect(addr).await;
     client.expect_ssl_declined().await;
     client.send(&startup(&t.user, &t.database)).await;
     let hello = client.read_until_ready().await;
+    assert_trust_login(&hello);
+    (client, task)
+}
+
+fn assert_trust_login(hello: &[pg_faults::BackendMessage]) {
     let auth = &hello[0];
     assert_eq!(auth.kind(), BackendKind::Authentication);
     assert_eq!(
@@ -78,7 +86,20 @@ async fn connected(
         0u32.to_be_bytes(),
         "the server asked for authentication; this test needs a trust-authenticated user"
     );
-    (client, task)
+}
+
+/// A client that talks to the server directly, past the proxy: the witness
+/// that says what the server did.
+async fn direct(t: &Target) -> Client {
+    let addr = tokio::net::lookup_host(&t.host_port)
+        .await
+        .unwrap()
+        .next()
+        .expect("the server address resolves");
+    let mut client = Client::connect(addr).await;
+    client.send(&startup(&t.user, &t.database)).await;
+    assert_trust_login(&client.read_until_ready().await);
+    client
 }
 
 async fn run(client: &mut Client, sql: &str) -> Vec<pg_faults::BackendMessage> {
@@ -183,4 +204,153 @@ async fn commit_reply_in_the_extended_protocol() {
 
     client.send(&terminate()).await;
     proxy.await.unwrap().expect("clean end");
+}
+
+/// The SQLSTATE of an `ErrorResponse`, if the reply holds one.
+fn sqlstate(frames: &[pg_faults::BackendMessage]) -> Option<String> {
+    let error = frames
+        .iter()
+        .find(|m| m.kind() == BackendKind::ErrorResponse)?;
+    let mut body = error.body();
+    while let Some((&field, rest)) = body.split_first() {
+        if field == 0 {
+            break;
+        }
+        let end = rest.iter().position(|b| *b == 0)?;
+        if field == b'C' {
+            return Some(String::from_utf8_lossy(&rest[..end]).into_owned());
+        }
+        body = &rest[end + 1..];
+    }
+    None
+}
+
+/// A table name no other test, and no other run against the same database at
+/// the same time, uses.
+fn table_name(test: &str) -> String {
+    format!("pg_faults_{test}_{}", std::process::id())
+}
+
+/// Creates a table with a primary key; the key makes a second insert of the
+/// same id wait for, and then collide with, an earlier transaction.
+async fn fresh_table(witness: &mut Client, name: &str) {
+    run(witness, &format!("DROP TABLE IF EXISTS {name}")).await;
+    let created = run(
+        witness,
+        &format!("CREATE TABLE {name} (id int PRIMARY KEY)"),
+    )
+    .await;
+    assert_eq!(sqlstate(&created), None);
+}
+
+/// Inserts id 1 on the witness connection and reports the SQLSTATE of the
+/// failure, if any. If a transaction that inserted id 1 is still open this
+/// waits for it; 23505 means one of them committed.
+async fn insert_one(witness: &mut Client, table: &str) -> Option<String> {
+    sqlstate(&run(witness, &format!("INSERT INTO {table} VALUES (1)")).await)
+}
+
+#[tokio::test]
+async fn a_lost_commit_reply_leaves_the_transaction_committed() {
+    let t = target_or_skip!();
+    let table = &table_name("lost_reply");
+    let mut witness = direct(&t).await;
+    fresh_table(&mut witness, table).await;
+
+    let (mut client, proxy) = connected_with(&t, vec![Rule::drop_commit_reply()]).await;
+    run(&mut client, "BEGIN").await;
+    run(&mut client, &format!("INSERT INTO {table} VALUES (1)")).await;
+    client.send(&query("COMMIT")).await;
+    // The client gets no answer at all, only a dead connection.
+    assert!(client.read_to_cut().await.is_empty());
+    let stats = proxy.await.unwrap().expect("a cut is not an error");
+    assert!(stats.cut);
+    assert_eq!(stats.swallowed_frames, 2);
+
+    // The server committed: inserting the same key again is a duplicate.
+    assert_eq!(
+        insert_one(&mut witness, table).await.as_deref(),
+        Some("23505")
+    );
+    run(&mut witness, &format!("DROP TABLE {table}")).await;
+}
+
+#[tokio::test]
+async fn a_lost_commit_reply_in_the_extended_protocol_leaves_the_transaction_committed() {
+    let t = target_or_skip!();
+    let table = &table_name("lost_reply_ext");
+    let mut witness = direct(&t).await;
+    fresh_table(&mut witness, table).await;
+
+    let (mut client, proxy) = connected_with(&t, vec![Rule::drop_commit_reply()]).await;
+    run(&mut client, "BEGIN").await;
+    run(&mut client, &format!("INSERT INTO {table} VALUES (1)")).await;
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&parse("COMMIT"));
+    batch.extend_from_slice(&bind());
+    batch.extend_from_slice(&execute());
+    batch.extend_from_slice(&sync());
+    client.send(&batch).await;
+    // ParseComplete and BindComplete are delivered, nothing after them.
+    let got = client.read_to_cut().await;
+    assert_eq!(
+        got,
+        [encode_message(b'1', &[]), encode_message(b'2', &[])].concat()
+    );
+    assert!(proxy.await.unwrap().unwrap().cut);
+
+    assert_eq!(
+        insert_one(&mut witness, table).await.as_deref(),
+        Some("23505")
+    );
+    run(&mut witness, &format!("DROP TABLE {table}")).await;
+}
+
+#[tokio::test]
+async fn a_commit_cut_before_it_is_sent_is_rolled_back() {
+    let t = target_or_skip!();
+    let table = &table_name("cut_before");
+    let mut witness = direct(&t).await;
+    fresh_table(&mut witness, table).await;
+
+    let rule = Rule::new(Matcher::commit_request(), Action::CutBefore).unwrap();
+    let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+    run(&mut client, "BEGIN").await;
+    run(&mut client, &format!("INSERT INTO {table} VALUES (1)")).await;
+    client.send(&query("COMMIT")).await;
+    assert!(client.read_to_cut().await.is_empty());
+    assert!(proxy.await.unwrap().unwrap().cut);
+
+    // The insert of the cut transaction holds the key until the server notices
+    // the dead connection and rolls it back; then this insert goes through.
+    assert_eq!(insert_one(&mut witness, table).await, None);
+    run(&mut witness, &format!("DROP TABLE {table}")).await;
+}
+
+#[tokio::test]
+async fn a_delayed_query_still_completes_and_takes_the_time() {
+    let t = target_or_skip!();
+    let delay = Duration::from_millis(250);
+    let rule = Rule::new(
+        Matcher::frontend(pg_faults::message::FrontendKind::Query).nth(2),
+        Action::delay(delay),
+    )
+    .unwrap();
+    let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+
+    let started = Instant::now();
+    run(&mut client, "SELECT 1").await;
+    assert!(
+        started.elapsed() < delay,
+        "the first query was not the delayed one"
+    );
+    let started = Instant::now();
+    let frames = run(&mut client, "SELECT 2").await;
+    assert!(started.elapsed() >= delay);
+    assert_eq!(frames[2].command_tag(), Some("SELECT 1"));
+
+    client.send(&terminate()).await;
+    let stats = proxy.await.unwrap().expect("clean end");
+    assert_eq!(stats.faults, 1);
+    assert!(!stats.cut);
 }

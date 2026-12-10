@@ -441,3 +441,20 @@ fn a_nan_probability_is_refused() {
 fn a_delay_range_must_be_ordered() {
     let _ = Action::delay_between(Duration::from_secs(2), Duration::from_secs(1));
 }
+
+#[test]
+fn a_delay_built_by_hand_with_its_ends_swapped_waits_the_shorter_one() {
+    // The enum's fields are public, so the ordering check of `delay_between`
+    // can be bypassed; the engine must not misbehave when it is.
+    let mut s = session(vec![rule(
+        Matcher::frontend(FrontendKind::Query),
+        Action::Delay {
+            min: Duration::from_millis(30),
+            max: Duration::from_millis(10),
+        },
+    )]);
+    assert_eq!(
+        s.frontend(&query("q")).delay,
+        Some(Duration::from_millis(30))
+    );
+}

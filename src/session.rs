@@ -99,7 +99,7 @@ impl Session {
             fired = true;
             let fault = match rule.action() {
                 Action::Delay { min, max } => {
-                    let wait = if min == max {
+                    let wait = if min >= max {
                         min
                     } else {
                         Duration::from_nanos(self.rng.range_inclusive(nanos(min), nanos(max)))

@@ -234,7 +234,9 @@ pub enum Action {
     /// message also holds up replies that are already waiting at the proxy,
     /// and the other way round. It models a stalled link, not a slow one-way
     /// path. The wait is `min` or, when `max` is larger, a value in
-    /// `min..=max` picked from the seeded generator.
+    /// `min..=max` picked from the seeded generator. It needs a tokio runtime
+    /// with the time driver enabled (`#[tokio::main]` and `#[tokio::test]` have
+    /// it; a hand-built runtime needs `enable_time` or `enable_all`).
     Delay {
         /// The shortest wait.
         min: Duration,

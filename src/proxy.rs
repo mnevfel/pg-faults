@@ -84,7 +84,7 @@ pub struct ConnectionStats {
     pub declined_encryption_requests: u64,
     /// Times a rule fired on this connection.
     pub faults: u64,
-    /// Frames from the server that were swallowed by [`Action::DropReply`].
+    /// Frames from the server that were swallowed by [`Action::DropReply`](crate::Action::DropReply).
     pub swallowed_frames: u64,
     /// True if a rule closed the connection.
     pub cut: bool,
