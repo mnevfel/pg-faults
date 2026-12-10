@@ -13,7 +13,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::commit::{is_commit_request, is_commit_tag};
+use crate::commit::is_commit_request;
 use crate::frame::{BackendMessage, FrontendMessage};
 use crate::message::{BackendKind, FrontendKind};
 use crate::proxy::Direction;

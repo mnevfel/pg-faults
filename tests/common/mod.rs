@@ -105,3 +105,42 @@ impl Client {
         .expect("timed out waiting for ReadyForQuery")
     }
 }
+
+/// Extended-protocol builders (unnamed statement and portal, no parameters).
+pub fn parse(sql: &str) -> Bytes {
+    let mut body = vec![0];
+    body.extend_from_slice(sql.as_bytes());
+    body.extend_from_slice(&[0, 0, 0]);
+    encode_message(b'P', &body)
+}
+
+pub fn bind() -> Bytes {
+    encode_message(b'B', &[0; 8])
+}
+
+pub fn execute() -> Bytes {
+    encode_message(b'E', &[0; 5])
+}
+
+pub fn sync() -> Bytes {
+    encode_message(b'S', &[])
+}
+
+impl Client {
+    /// Reads until the connection ends and returns every byte that arrived.
+    /// A reset counts as an end, as a plain close does.
+    pub async fn read_to_cut(&mut self) -> Vec<u8> {
+        tokio::time::timeout(STEP, async {
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match self.stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return all,
+                    Ok(n) => all.extend_from_slice(&buf[..n]),
+                }
+            }
+        })
+        .await
+        .expect("the connection was not cut")
+    }
+}

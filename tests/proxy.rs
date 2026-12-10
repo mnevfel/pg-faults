@@ -154,6 +154,7 @@ async fn a_session_passes_through_and_ssl_is_declined() {
             frontend_frames: 4,
             backend_frames: 3 + 2 + 2,
             declined_encryption_requests: 1,
+            ..ConnectionStats::default()
         }
     );
 
