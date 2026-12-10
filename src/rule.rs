@@ -1,0 +1,407 @@
+//! Rules: which messages a fault applies to, and what the fault is.
+//!
+//! A [`Rule`] is a [`Matcher`] plus an [`Action`]. The matcher says which
+//! message (by kind, by direction, by occurrence); the action says what the
+//! proxy does to it. Rules apply to regular messages only: the startup-phase
+//! frames (`StartupMessage`, `SSLRequest`, `GSSENCRequest`, `CancelRequest`)
+//! have no message kind and are never matched or counted.
+//!
+//! Counting is per connection. Every rule keeps its own count of the messages
+//! it selects, so the 2nd `Query` of a connection is the 2nd `Query` whatever
+//! other rules do.
+
+use std::fmt;
+use std::time::Duration;
+
+use crate::commit::{is_commit_request, is_commit_tag};
+use crate::frame::{BackendMessage, FrontendMessage};
+use crate::message::{BackendKind, FrontendKind};
+use crate::proxy::Direction;
+
+/// The kind of a message, with the direction it travels in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MessageKind {
+    /// A message from the client to the server.
+    Frontend(FrontendKind),
+    /// A message from the server to the client.
+    Backend(BackendKind),
+}
+
+impl MessageKind {
+    /// The direction messages of this kind travel in.
+    pub fn direction(self) -> Direction {
+        match self {
+            Self::Frontend(_) => Direction::Frontend,
+            Self::Backend(_) => Direction::Backend,
+        }
+    }
+
+    /// The one-byte message tag.
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::Frontend(k) => k.tag(),
+            Self::Backend(k) => k.tag(),
+        }
+    }
+}
+
+/// Which of the messages a matcher selects a rule applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Occurrence {
+    /// Every selected message.
+    Every,
+    /// Only the n-th selected message of a connection, counted from 1.
+    Nth(u64),
+    /// The n-th selected message of a connection and every one after it.
+    From(u64),
+}
+
+impl Occurrence {
+    /// Whether the `count`-th selected message (from 1) is one the rule applies to.
+    pub(crate) fn admits(self, count: u64) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Nth(n) => count == n,
+            Self::From(n) => count >= n,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Filter {
+    None,
+    /// A `CommandComplete` with exactly this tag.
+    CommandTag(String),
+    /// A `Query` or `Parse` whose text is a bare COMMIT.
+    CommitRequest,
+}
+
+/// Selects messages: by kind, by direction and by occurrence.
+///
+/// Build one with a constructor, then narrow it with [`nth`](Self::nth) or
+/// [`from`](Self::from):
+///
+/// ```
+/// use pg_faults::Matcher;
+/// use pg_faults::message::FrontendKind;
+///
+/// // The third Query of each connection.
+/// let third_query = Matcher::frontend(FrontendKind::Query).nth(3);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Matcher {
+    direction: Direction,
+    kind: Option<MessageKind>,
+    filter: Filter,
+    occurrence: Occurrence,
+}
+
+impl Matcher {
+    fn new(direction: Direction, kind: Option<MessageKind>, filter: Filter) -> Self {
+        Self {
+            direction,
+            kind,
+            filter,
+            occurrence: Occurrence::Every,
+        }
+    }
+
+    /// Messages of this kind from the client.
+    pub fn frontend(kind: FrontendKind) -> Self {
+        Self::new(
+            Direction::Frontend,
+            Some(MessageKind::Frontend(kind)),
+            Filter::None,
+        )
+    }
+
+    /// Messages of this kind from the server.
+    pub fn backend(kind: BackendKind) -> Self {
+        Self::new(
+            Direction::Backend,
+            Some(MessageKind::Backend(kind)),
+            Filter::None,
+        )
+    }
+
+    /// Every regular message in one direction, whatever its kind.
+    pub fn any(direction: Direction) -> Self {
+        Self::new(direction, None, Filter::None)
+    }
+
+    /// A `CommandComplete` from the server with exactly this command tag, for
+    /// example `INSERT 0 1`.
+    pub fn command_complete(tag: impl Into<String>) -> Self {
+        Self::new(
+            Direction::Backend,
+            Some(MessageKind::Backend(BackendKind::CommandComplete)),
+            Filter::CommandTag(tag.into()),
+        )
+    }
+
+    /// The server's `CommandComplete` with tag `COMMIT`: the server committed.
+    ///
+    /// A COMMIT in an aborted transaction is answered with `ROLLBACK` and does
+    /// not match; neither does `COMMIT PREPARED`.
+    pub fn commit_complete() -> Self {
+        Self::command_complete("COMMIT")
+    }
+
+    /// A `Query` or `Parse` from the client whose text is a bare COMMIT (see
+    /// [`is_commit_statement`](crate::is_commit_statement)).
+    ///
+    /// This reads SQL text and fires before the server has seen the COMMIT. In
+    /// the extended protocol it selects the `Parse`, not the `Execute`.
+    pub fn commit_request() -> Self {
+        Self::new(Direction::Frontend, None, Filter::CommitRequest)
+    }
+
+    /// Only the n-th selected message of a connection, counted from 1.
+    ///
+    /// # Panics
+    ///
+    /// If `n` is 0.
+    pub fn nth(mut self, n: u64) -> Self {
+        assert!(n >= 1, "occurrences are counted from 1");
+        self.occurrence = Occurrence::Nth(n);
+        self
+    }
+
+    /// The n-th selected message of a connection and every one after it.
+    ///
+    /// # Panics
+    ///
+    /// If `n` is 0.
+    pub fn from(mut self, n: u64) -> Self {
+        assert!(n >= 1, "occurrences are counted from 1");
+        self.occurrence = Occurrence::From(n);
+        self
+    }
+
+    /// The direction of the messages selected.
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// Which of the selected messages a rule applies to.
+    pub fn occurrence(&self) -> Occurrence {
+        self.occurrence
+    }
+
+    pub(crate) fn selects_frontend(&self, message: &FrontendMessage) -> bool {
+        if self.direction != Direction::Frontend {
+            return false;
+        }
+        if self
+            .kind
+            .is_some_and(|kind| kind != MessageKind::Frontend(message.kind()))
+        {
+            return false;
+        }
+        match &self.filter {
+            Filter::None => true,
+            Filter::CommitRequest => is_commit_request(message),
+            Filter::CommandTag(_) => false,
+        }
+    }
+
+    pub(crate) fn selects_backend(&self, message: &BackendMessage) -> bool {
+        if self.direction != Direction::Backend {
+            return false;
+        }
+        if self
+            .kind
+            .is_some_and(|kind| kind != MessageKind::Backend(message.kind()))
+        {
+            return false;
+        }
+        match &self.filter {
+            Filter::None => true,
+            Filter::CommandTag(tag) => message.command_tag() == Some(tag.as_str()),
+            Filter::CommitRequest => false,
+        }
+    }
+}
+
+/// What the proxy does to a message a rule applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Action {
+    /// Holds the message back before forwarding it.
+    ///
+    /// The proxy serves both directions of a connection from one task, so
+    /// while it waits nothing moves in either direction: a delay on a client
+    /// message also holds up replies that are already waiting at the proxy,
+    /// and the other way round. It models a stalled link, not a slow one-way
+    /// path. The wait is `min` or, when `max` is larger, a value in
+    /// `min..=max` picked from the seeded generator.
+    Delay {
+        /// The shortest wait.
+        min: Duration,
+        /// The longest wait.
+        max: Duration,
+    },
+    /// Closes the connection to both sides instead of forwarding the message.
+    ///
+    /// On a client message this is "the message never arrived": a COMMIT cut
+    /// this way never reaches the server, which rolls the transaction back.
+    CutBefore,
+    /// Forwards the message, then closes the connection to both sides.
+    CutAfter,
+    /// For a message from the server: swallows it and every following message
+    /// up to and including the next `ReadyForQuery`, then closes the
+    /// connection to both sides.
+    ///
+    /// On the `CommandComplete` of a COMMIT this is the lost-reply case: the
+    /// server committed, the client sees a dead connection. Only rules on
+    /// server messages can use it.
+    DropReply,
+}
+
+impl Action {
+    /// A fixed delay.
+    pub fn delay(duration: Duration) -> Self {
+        Self::Delay {
+            min: duration,
+            max: duration,
+        }
+    }
+
+    /// A delay picked from `min..=max` for each message, from the seeded
+    /// generator.
+    ///
+    /// # Panics
+    ///
+    /// If `min` is longer than `max`.
+    pub fn delay_between(min: Duration, max: Duration) -> Self {
+        assert!(min <= max, "the shortest delay is longer than the longest");
+        Self::Delay { min, max }
+    }
+}
+
+/// Why a rule could not be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuleError {
+    /// [`Action::DropReply`] needs a matcher on server messages: the reply to
+    /// a message is only known once the server sends it.
+    DropReplyNeedsServerMessage,
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DropReplyNeedsServerMessage => {
+                f.write_str("DropReply needs a matcher on messages from the server")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RuleError {}
+
+/// A matcher and the action it triggers.
+///
+/// Rules are checked in the order they were added to the proxy. Every rule
+/// counts the messages it selects; the first rule that applies to a message
+/// (right occurrence, and the probability check passed) acts, and later rules
+/// only count it.
+///
+/// ```
+/// use pg_faults::{Action, Matcher, Rule};
+///
+/// // The server commits, the client never hears about it.
+/// let lost_reply = Rule::drop_commit_reply();
+///
+/// // The same, for the second COMMIT of a connection only.
+/// let second = Rule::new(Matcher::commit_complete().nth(2), Action::DropReply)
+///     .unwrap()
+///     .named("second commit");
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rule {
+    name: Option<String>,
+    matcher: Matcher,
+    action: Action,
+    probability: f64,
+}
+
+impl Rule {
+    /// Combines a matcher and an action.
+    ///
+    /// Fails if the action cannot work with the matcher (see [`RuleError`]).
+    pub fn new(matcher: Matcher, action: Action) -> Result<Self, RuleError> {
+        if action == Action::DropReply && matcher.direction() != Direction::Backend {
+            return Err(RuleError::DropReplyNeedsServerMessage);
+        }
+        Ok(Self {
+            name: None,
+            matcher,
+            action,
+            probability: 1.0,
+        })
+    }
+
+    /// Drops the server's reply to every COMMIT that commits, then cuts the
+    /// connection. The transaction is committed on the server; the client
+    /// sees a dead connection and cannot know it.
+    pub fn drop_commit_reply() -> Self {
+        Self::new(Matcher::commit_complete(), Action::DropReply)
+            .expect("DropReply on a server message is valid")
+    }
+
+    /// Cuts a connection after the n-th regular message sent in `direction`
+    /// (the n-th message is still delivered). Counts messages of every kind.
+    ///
+    /// # Panics
+    ///
+    /// If `n` is 0.
+    pub fn cut_after(direction: Direction, n: u64) -> Self {
+        Self::new(Matcher::any(direction).nth(n), Action::CutAfter)
+            .expect("CutAfter fits any matcher")
+    }
+
+    /// Names the rule; the name appears in [`FaultEvent`](crate::FaultEvent).
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// The rule applies to a selected message only with this probability, drawn
+    /// from the seeded generator. The draw is made once per selected message
+    /// whose occurrence the matcher admits, so a seed and a conversation give
+    /// the same faults every time.
+    ///
+    /// # Panics
+    ///
+    /// If `p` is not in `0.0..=1.0` (NaN included).
+    pub fn with_probability(mut self, p: f64) -> Self {
+        assert!(
+            (0.0..=1.0).contains(&p),
+            "a probability is between 0 and 1, got {p}"
+        );
+        self.probability = p;
+        self
+    }
+
+    /// The name given with [`named`](Self::named).
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The matcher.
+    pub fn matcher(&self) -> &Matcher {
+        &self.matcher
+    }
+
+    /// The action.
+    pub fn action(&self) -> Action {
+        self.action
+    }
+
+    /// The probability set with [`with_probability`](Self::with_probability),
+    /// 1.0 by default.
+    pub fn probability(&self) -> f64 {
+        self.probability
+    }
+}

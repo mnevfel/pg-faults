@@ -1,0 +1,443 @@
+use super::*;
+use crate::event::FaultKind;
+use crate::message::{BackendKind, FrontendKind};
+use crate::proxy::Direction;
+use crate::rule::{Action, Matcher, MessageKind, Rule, RuleError};
+use crate::{BackendDecoder, FrontendDecoder, FrontendFrame, encode_message};
+
+fn fe(tag: u8, body: &[u8]) -> FrontendMessage {
+    let mut d = FrontendDecoder::new();
+    // Skip the startup phase: a regular message is only decoded after it.
+    let mut startup = 8u32.to_be_bytes().to_vec();
+    startup.extend_from_slice(&(3u32 << 16).to_be_bytes());
+    d.push(&startup);
+    d.next_frame().unwrap().unwrap();
+    d.push(&encode_message(tag, body));
+    match d.next_frame().unwrap().unwrap() {
+        FrontendFrame::Message(m) => m,
+        other => panic!("not a regular frame: {other:?}"),
+    }
+}
+
+fn be(tag: u8, body: &[u8]) -> BackendMessage {
+    let mut d = BackendDecoder::new();
+    d.push(&encode_message(tag, body));
+    d.next_frame().unwrap().unwrap()
+}
+
+fn query(sql: &str) -> FrontendMessage {
+    let mut body = sql.as_bytes().to_vec();
+    body.push(0);
+    fe(b'Q', &body)
+}
+
+fn parse(sql: &str) -> FrontendMessage {
+    let mut body = vec![0];
+    body.extend_from_slice(sql.as_bytes());
+    body.extend_from_slice(&[0, 0, 0]);
+    fe(b'P', &body)
+}
+
+fn sync() -> FrontendMessage {
+    fe(b'S', &[])
+}
+
+fn tag(text: &str) -> BackendMessage {
+    let mut body = text.as_bytes().to_vec();
+    body.push(0);
+    be(b'C', &body)
+}
+
+fn ready() -> BackendMessage {
+    be(b'Z', b"I")
+}
+
+fn data_row() -> BackendMessage {
+    be(b'D', &[0, 0])
+}
+
+fn session(rules: Vec<Rule>) -> Session {
+    session_seeded(rules, 1, 1)
+}
+
+fn session_seeded(rules: Vec<Rule>, seed: u64, connection: u64) -> Session {
+    Session::new(
+        Arc::new(rules),
+        Rng::for_connection(seed, connection),
+        connection,
+    )
+}
+
+fn rule(matcher: Matcher, action: Action) -> Rule {
+    Rule::new(matcher, action).unwrap()
+}
+
+fn fired(step: &Step) -> bool {
+    step.fault.is_some()
+}
+
+#[test]
+fn without_rules_everything_is_forwarded() {
+    let mut s = session(vec![]);
+    for m in [query("SELECT 1"), sync()] {
+        assert_eq!(
+            s.frontend(&m),
+            Step {
+                forward: true,
+                ..Step::default()
+            }
+        );
+    }
+    let step = s.backend(&tag("SELECT 1"));
+    assert!(step.forward && !fired(&step) && !step.cut);
+}
+
+#[test]
+fn a_matcher_selects_by_kind_and_by_direction() {
+    let mut s = session(vec![rule(
+        Matcher::frontend(FrontendKind::Query),
+        Action::CutBefore,
+    )]);
+    // Another kind from the client: untouched.
+    assert!(!fired(&s.frontend(&parse("SELECT 1"))));
+    // The same tag byte from the server is another message: Close is 'C' too.
+    assert!(!fired(&s.backend(&tag("SELECT 1"))));
+    assert!(fired(&s.frontend(&query("SELECT 1"))));
+
+    let mut s = session(vec![rule(
+        Matcher::backend(BackendKind::CommandComplete),
+        Action::CutBefore,
+    )]);
+    // Close from the client has the tag 'C', as CommandComplete has.
+    assert!(!fired(&s.frontend(&fe(b'C', b"S\0"))));
+    assert!(fired(&s.backend(&tag("SELECT 1"))));
+}
+
+#[test]
+fn the_nth_occurrence_counts_only_the_messages_the_rule_selects() {
+    let mut s = session(vec![rule(
+        Matcher::frontend(FrontendKind::Query).nth(2),
+        Action::CutBefore,
+    )]);
+    assert!(!fired(&s.frontend(&query("a"))));
+    assert!(!fired(&s.frontend(&sync()))); // another kind
+    assert!(!fired(&s.backend(&tag("x")))); // the other direction
+    let second = s.frontend(&query("b"));
+    assert!(fired(&second));
+    assert_eq!(second.fault.unwrap().occurrence, 2);
+    assert!(!fired(&s.frontend(&query("c"))));
+}
+
+#[test]
+fn from_applies_to_the_nth_and_every_later_one() {
+    let mut s = session(vec![rule(
+        Matcher::frontend(FrontendKind::Query).from(2),
+        Action::delay(Duration::from_millis(1)),
+    )]);
+    let hits: Vec<bool> = (0..4).map(|_| fired(&s.frontend(&query("q")))).collect();
+    assert_eq!(hits, [false, true, true, true]);
+}
+
+#[test]
+fn cut_after_n_delivers_the_nth_message_and_then_cuts() {
+    let mut s = session(vec![Rule::cut_after(Direction::Frontend, 3)]);
+    // Messages in the other direction are not counted.
+    assert!(!s.backend(&ready()).cut);
+    for m in [query("a"), sync()] {
+        let step = s.frontend(&m);
+        assert!(step.forward && !step.cut);
+    }
+    let third = s.frontend(&parse("x"));
+    assert!(third.forward && third.cut);
+    assert_eq!(third.fault.unwrap().fault, FaultKind::CutAfter);
+}
+
+#[test]
+fn cut_before_does_not_deliver_the_message() {
+    let mut s = session(vec![rule(Matcher::commit_request(), Action::CutBefore)]);
+    assert!(s.frontend(&query("SELECT 1")).forward);
+    let step = s.frontend(&query("COMMIT"));
+    assert!(!step.forward && step.cut);
+    assert_eq!(step.fault.unwrap().fault, FaultKind::CutBefore);
+}
+
+#[test]
+fn a_dropped_reply_runs_from_the_commit_tag_to_ready_for_query_and_then_cuts() {
+    let mut s = session(vec![Rule::drop_commit_reply()]);
+    // The earlier part of the reply is delivered.
+    assert!(s.backend(&be(b'1', &[])).forward); // ParseComplete
+    let start = s.backend(&tag("COMMIT"));
+    assert!(!start.forward && start.swallowed && !start.cut);
+    assert_eq!(start.fault.as_ref().unwrap().fault, FaultKind::DropReply);
+    // Whatever follows up to ReadyForQuery is swallowed, with no new fault.
+    let mid = s.backend(&data_row());
+    assert!(!mid.forward && mid.swallowed && !mid.cut && !fired(&mid));
+    let end = s.backend(&ready());
+    assert!(!end.forward && end.swallowed && end.cut && !fired(&end));
+}
+
+#[test]
+fn a_rollback_or_prepared_commit_tag_is_not_a_commit_reply() {
+    let mut s = session(vec![Rule::drop_commit_reply()]);
+    for text in ["ROLLBACK", "COMMIT PREPARED", "SELECT 1", "commit"] {
+        let step = s.backend(&tag(text));
+        assert!(step.forward && !fired(&step), "{text}");
+    }
+}
+
+#[test]
+fn messages_from_the_client_still_pass_while_a_reply_is_being_swallowed() {
+    let mut s = session(vec![Rule::drop_commit_reply()]);
+    s.backend(&tag("COMMIT"));
+    let step = s.frontend(&query("SELECT 2"));
+    assert!(step.forward && !step.cut);
+}
+
+#[test]
+fn a_swallowed_reply_does_not_run_other_server_rules() {
+    let mut s = session(vec![
+        Rule::drop_commit_reply(),
+        rule(
+            Matcher::backend(BackendKind::DataRow),
+            Action::delay(Duration::from_secs(1)),
+        ),
+    ]);
+    s.backend(&tag("COMMIT"));
+    let step = s.backend(&data_row());
+    assert!(step.delay.is_none() && !fired(&step));
+}
+
+#[test]
+fn a_drop_on_a_ready_for_query_cuts_at_once() {
+    let mut s = session(vec![rule(
+        Matcher::backend(BackendKind::ReadyForQuery),
+        Action::DropReply,
+    )]);
+    let step = s.backend(&ready());
+    assert!(!step.forward && step.swallowed && step.cut);
+}
+
+#[test]
+fn a_fixed_delay_is_reported_and_forwards() {
+    let mut s = session(vec![rule(
+        Matcher::frontend(FrontendKind::Sync),
+        Action::delay(Duration::from_millis(40)),
+    )]);
+    let step = s.frontend(&sync());
+    assert!(step.forward && !step.cut);
+    assert_eq!(step.delay, Some(Duration::from_millis(40)));
+    assert_eq!(
+        step.fault.unwrap().fault,
+        FaultKind::Delay(Duration::from_millis(40))
+    );
+}
+
+fn jitter_delays(seed: u64, connection: u64) -> Vec<Duration> {
+    let mut s = session_seeded(
+        vec![rule(
+            Matcher::frontend(FrontendKind::Query),
+            Action::delay_between(Duration::from_millis(10), Duration::from_millis(500)),
+        )],
+        seed,
+        connection,
+    );
+    (0..20)
+        .map(|_| s.frontend(&query("q")).delay.unwrap())
+        .collect()
+}
+
+#[test]
+fn a_jittered_delay_stays_in_range_and_follows_the_seed() {
+    let a = jitter_delays(5, 1);
+    assert!(
+        a.iter()
+            .all(|d| (Duration::from_millis(10)..=Duration::from_millis(500)).contains(d))
+    );
+    assert!(a.windows(2).any(|w| w[0] != w[1]), "all equal: {a:?}");
+    assert_eq!(a, jitter_delays(5, 1));
+    assert_ne!(a, jitter_delays(6, 1));
+    assert_ne!(a, jitter_delays(5, 2));
+}
+
+#[test]
+fn the_first_rule_that_applies_acts_and_later_ones_still_count() {
+    let mut s = session(vec![
+        rule(
+            Matcher::frontend(FrontendKind::Query).nth(1),
+            Action::delay(Duration::from_millis(1)),
+        ),
+        rule(
+            Matcher::frontend(FrontendKind::Query).nth(1),
+            Action::CutBefore,
+        ),
+    ]);
+    let first = s.frontend(&query("a"));
+    let event = first.fault.unwrap();
+    assert_eq!(event.rule, 0);
+    assert!(first.forward && !first.cut);
+    // Rule 1 counted the first Query although rule 0 acted, so its nth(1) is gone.
+    assert!(!fired(&s.frontend(&query("b"))));
+}
+
+#[test]
+fn a_probability_is_drawn_once_per_admitted_message_from_the_seeded_generator() {
+    // Occurrence 3 only, probability 0.5: the single draw is the first value of
+    // the connection's generator, so the outcome can be predicted.
+    for seed in 0..20 {
+        let expected = Rng::for_connection(seed, 1).chance(0.5);
+        let mut s = session_seeded(
+            vec![
+                rule(
+                    Matcher::frontend(FrontendKind::Query).nth(3),
+                    Action::CutBefore,
+                )
+                .with_probability(0.5),
+            ],
+            seed,
+            1,
+        );
+        assert!(!fired(&s.frontend(&query("1"))));
+        assert!(!fired(&s.frontend(&query("2"))));
+        assert_eq!(fired(&s.frontend(&query("3"))), expected, "seed {seed}");
+    }
+}
+
+fn fired_pattern(seed: u64, connection: u64) -> Vec<bool> {
+    let mut s = session_seeded(
+        vec![
+            rule(
+                Matcher::frontend(FrontendKind::Query),
+                Action::delay(Duration::from_millis(1)),
+            )
+            .with_probability(0.5),
+        ],
+        seed,
+        connection,
+    );
+    (0..200).map(|_| fired(&s.frontend(&query("q")))).collect()
+}
+
+#[test]
+fn a_probabilistic_rule_is_reproducible_by_seed() {
+    let a = fired_pattern(77, 1);
+    let hits = a.iter().filter(|h| **h).count();
+    assert!((60..140).contains(&hits), "hits: {hits}");
+    assert_eq!(a, fired_pattern(77, 1));
+    assert_ne!(a, fired_pattern(78, 1));
+    assert_ne!(a, fired_pattern(77, 2));
+}
+
+#[test]
+fn probability_zero_never_fires_and_one_always_fires() {
+    let run = |p: f64| {
+        let mut s = session(vec![
+            rule(
+                Matcher::frontend(FrontendKind::Query),
+                Action::delay(Duration::from_millis(1)),
+            )
+            .with_probability(p),
+        ]);
+        (0..50).filter(|_| fired(&s.frontend(&query("q")))).count()
+    };
+    assert_eq!(run(0.0), 0);
+    assert_eq!(run(1.0), 50);
+}
+
+#[test]
+fn a_fault_event_says_where_it_happened() {
+    let mut s = session_seeded(
+        vec![
+            Rule::cut_after(Direction::Backend, 99),
+            Rule::drop_commit_reply().named("lost commit reply"),
+        ],
+        1,
+        7,
+    );
+    let e = s.backend(&tag("COMMIT")).fault.unwrap();
+    assert_eq!(e.connection, 7);
+    assert_eq!(e.rule, 1);
+    assert_eq!(e.rule_name.as_deref(), Some("lost commit reply"));
+    assert_eq!(
+        e.message,
+        MessageKind::Backend(BackendKind::CommandComplete)
+    );
+    assert_eq!(e.occurrence, 1);
+    assert_eq!(e.fault, FaultKind::DropReply);
+}
+
+#[test]
+fn commit_request_sees_query_and_parse_with_a_bare_commit() {
+    let mut s = session(vec![rule(Matcher::commit_request(), Action::CutBefore)]);
+    assert!(!fired(&s.frontend(&query("SELECT 1"))));
+    assert!(!fired(&s.frontend(&parse("SELECT 'COMMIT'"))));
+    assert!(!fired(&s.frontend(&fe(b'E', &[0; 5]))));
+    assert!(fired(&s.frontend(&parse("COMMIT"))));
+    let mut s = session(vec![rule(Matcher::commit_request(), Action::CutBefore)]);
+    assert!(fired(&s.frontend(&query(" commit ; "))));
+}
+
+#[test]
+fn command_complete_matches_the_whole_tag() {
+    let mut s = session(vec![rule(
+        Matcher::command_complete("INSERT 0 1"),
+        Action::CutAfter,
+    )]);
+    assert!(!fired(&s.backend(&tag("INSERT 0 2"))));
+    assert!(!fired(&s.backend(&tag("INSERT 0 1 "))));
+    assert!(fired(&s.backend(&tag("INSERT 0 1"))));
+}
+
+#[test]
+fn any_matches_every_kind_in_its_direction() {
+    let mut s = session(vec![rule(
+        Matcher::any(Direction::Backend).from(2),
+        Action::delay(Duration::from_millis(1)),
+    )]);
+    assert!(!fired(&s.backend(&data_row())));
+    assert!(fired(&s.backend(&ready())));
+    assert!(fired(&s.backend(&tag("x"))));
+    assert!(!fired(&s.frontend(&query("q"))));
+}
+
+#[test]
+fn a_reply_drop_needs_a_server_message() {
+    assert_eq!(
+        Rule::new(Matcher::commit_request(), Action::DropReply),
+        Err(RuleError::DropReplyNeedsServerMessage)
+    );
+    assert_eq!(
+        Rule::new(Matcher::any(Direction::Frontend), Action::DropReply),
+        Err(RuleError::DropReplyNeedsServerMessage)
+    );
+    assert!(Rule::new(Matcher::any(Direction::Backend), Action::DropReply).is_ok());
+}
+
+#[test]
+#[should_panic(expected = "counted from 1")]
+fn nth_zero_is_refused() {
+    let _ = Matcher::any(Direction::Frontend).nth(0);
+}
+
+#[test]
+#[should_panic(expected = "counted from 1")]
+fn from_zero_is_refused() {
+    let _ = Matcher::any(Direction::Frontend).from(0);
+}
+
+#[test]
+#[should_panic(expected = "probability")]
+fn a_probability_outside_zero_to_one_is_refused() {
+    let _ = rule(Matcher::any(Direction::Frontend), Action::CutAfter).with_probability(1.5);
+}
+
+#[test]
+#[should_panic(expected = "probability")]
+fn a_nan_probability_is_refused() {
+    let _ = rule(Matcher::any(Direction::Frontend), Action::CutAfter).with_probability(f64::NAN);
+}
+
+#[test]
+#[should_panic(expected = "longer than the longest")]
+fn a_delay_range_must_be_ordered() {
+    let _ = Action::delay_between(Duration::from_secs(2), Duration::from_secs(1));
+}
