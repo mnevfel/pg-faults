@@ -11,3 +11,7 @@ Nothing is released yet.
 - Frame layer for protocol 3.0: incremental decoders for both directions, startup-phase frames without a type byte, a length guard, typed message kinds.
 - Recognition of a COMMIT request and of the server's reply to it.
 - A pass-through proxy that answers `SSLRequest` and `GSSENCRequest` with `N`.
+- Rules: `Matcher` (kind, direction, n-th occurrence, command tag, bare COMMIT request) and `Action` (`DropReply`, `CutAfter`, `CutBefore`, `Delay`), `Rule::drop_commit_reply` and `Rule::cut_after`, probabilities per rule.
+- A seed for probabilistic rules and jittered delays, from a built-in SplitMix64 generator (no new dependency).
+- Events: `Proxy::with_event_handler` and `Proxy::events` report connections, applied faults and, from `Proxy::run`, how each connection ended.
+- `ConnectionStats` gained `faults`, `swallowed_frames` and `cut`.
