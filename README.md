@@ -179,13 +179,18 @@ When a connection dies while COMMIT is in flight, the client cannot know whether
 
 `tests/sqlx_retry.rs` runs three small applications against a real server through the proxy. The proxy drops the reply to the COMMIT on the first connection only, so the server commits, the application sees a broken connection, and the retry runs on a healthy one:
 
-```rust
-let proxy = Proxy::bind("127.0.0.1:0", "127.0.0.1:5432")
-    .await?
-    .with_rule(Rule::drop_commit_reply().on_connection(1));
-let port = proxy.local_addr()?.port();
-tokio::spawn(proxy.run());
-// Point the application at 127.0.0.1:<port> with ssl_mode(Disable).
+```rust,no_run
+use pg_faults::{Proxy, Rule};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::io::Result<()> {
+    let proxy = Proxy::bind("127.0.0.1:0", "127.0.0.1:5432")
+        .await?
+        .with_rule(Rule::drop_commit_reply().on_connection(1));
+    let port = proxy.local_addr()?.port();
+    println!("point the application at 127.0.0.1:{port} with ssl_mode(Disable)");
+    proxy.run().await
+}
 ```
 
 | Application | What the retry does | Outcome |
