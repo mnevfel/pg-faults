@@ -175,9 +175,26 @@ A target is `frontend` or `backend` (every message in that direction), `commit_c
 
 When a connection dies while COMMIT is in flight, the client cannot know whether the transaction committed. The server may have committed and the reply may be lost, or the COMMIT may never have arrived. Code that retries blindly can apply a change twice. Testing that case needs a fault at exactly the right message, which a protocol-blind TCP proxy cannot do. pg-faults parses the frames so a rule can say "drop the reply to COMMIT" instead of "cut after N bytes".
 
-## Planned
+## Example: a lost COMMIT, seen from sqlx
 
-Not built yet: an example with a Rust client that shows the lost-COMMIT case.
+`tests/sqlx_retry.rs` runs three small applications against a real server through the proxy. The proxy drops the reply to the COMMIT on the first connection only, so the server commits, the application sees a broken connection, and the retry runs on a healthy one:
+
+```rust
+let proxy = Proxy::bind("127.0.0.1:0", "127.0.0.1:5432")
+    .await?
+    .with_rule(Rule::drop_commit_reply().on_connection(1));
+let port = proxy.local_addr()?.port();
+tokio::spawn(proxy.run());
+// Point the application at 127.0.0.1:<port> with ssl_mode(Disable).
+```
+
+| Application | What the retry does | Outcome |
+| --- | --- | --- |
+| retries the same `INSERT`, no unique key | inserts again | the order is stored twice |
+| retries the same `INSERT`, unique `order_ref` | fails with SQLSTATE 23505 | the user sees a failure for an order that exists |
+| `INSERT ... ON CONFLICT (order_ref) DO NOTHING` | inserts nothing | one row, and the retry is a success |
+
+In every case the first attempt fails with `sqlx::Error::Io` and the test reads the table through a direct connection to show that the row was committed. sqlx is a dev-dependency only (`default-features = false`, features `runtime-tokio` and `postgres`); the library does not depend on it. The tests need `PG_FAULTS_TEST_URL` like those in `tests/postgres.rs` and are skipped without it.
 
 ## Limits
 
@@ -202,10 +219,10 @@ Not built yet: an example with a Rust client that shows the lost-COMMIT case.
 cargo test
 ```
 
-The tests in `tests/postgres.rs` need a server and run only when `PG_FAULTS_TEST_URL` is set; without it they print a note and pass:
+The tests in `tests/postgres.rs` and `tests/sqlx_retry.rs` need a server and run only when `PG_FAULTS_TEST_URL` is set; without it they print a note and pass:
 
 ```sh
-PG_FAULTS_TEST_URL=postgres://postgres@127.0.0.1:5432/postgres cargo test --test postgres
+PG_FAULTS_TEST_URL=postgres://postgres@127.0.0.1:5432/postgres cargo test --test postgres --test sqlx_retry
 ```
 
 ## License
