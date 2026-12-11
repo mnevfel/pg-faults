@@ -8,6 +8,7 @@ mod proxy;
 mod rng;
 mod rule;
 mod session;
+pub mod spec;
 
 pub use commit::{
     CommitReply, CommitWatcher, is_commit_request, is_commit_statement, is_commit_tag,
@@ -20,3 +21,4 @@ pub use frame::{
 };
 pub use proxy::{ConnectionStats, Direction, Proxy, ProxyError};
 pub use rule::{Action, Matcher, MessageKind, Occurrence, Rule, RuleError};
+pub use spec::SpecError;
