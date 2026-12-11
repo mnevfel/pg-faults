@@ -74,4 +74,4 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - run: cargo test --locked --test postgres -- --nocapture
+      - run: cargo test --locked --test postgres --test sqlx_retry -- --nocapture
