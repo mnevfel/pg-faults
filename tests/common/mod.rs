@@ -2,13 +2,17 @@
 //! crate's own decoder, and request builders.
 #![allow(dead_code)]
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use pg_faults::message::BackendKind;
-use pg_faults::{BackendDecoder, BackendMessage, encode_message};
+use pg_faults::message::{BackendKind, FrontendKind};
+use pg_faults::{
+    BackendDecoder, BackendMessage, FrontendDecoder, FrontendFrame, StartupKind, encode_message,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
 /// Every async step of a test is bounded, so a bug fails instead of hanging.
 pub const STEP: Duration = Duration::from_secs(10);
@@ -143,4 +147,102 @@ impl Client {
         .await
         .expect("the connection was not cut")
     }
+}
+
+/// What the scripted server saw, with the time it saw it.
+pub type Log = Arc<Mutex<Vec<(String, Instant)>>>;
+
+pub fn labels(log: &Log) -> Vec<String> {
+    log.lock().unwrap().iter().map(|(l, _)| l.clone()).collect()
+}
+
+pub fn time_of(log: &Log, label: &str) -> Instant {
+    log.lock()
+        .unwrap()
+        .iter()
+        .find(|(l, _)| l == label)
+        .unwrap_or_else(|| panic!("the server never saw {label}"))
+        .1
+}
+
+/// A server that speaks just enough protocol. It answers the startup message
+/// with AuthenticationOk, BackendKeyData and ReadyForQuery. A `Query` gets a
+/// CommandComplete (tag COMMIT for the text COMMIT, SELECT 1 otherwise) and
+/// ReadyForQuery. In the extended protocol Parse, Bind, Execute and Sync get
+/// ParseComplete, BindComplete, a CommandComplete with the same rule and
+/// ReadyForQuery. Terminate ends it. Every frame it sees is logged as
+/// `Query:<sql>`, `Parse:<sql>`, `Bind`, ... with a time stamp, and the log is
+/// shared so a test can read it while the server runs.
+pub async fn scripted_server() -> (String, Log, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let log: Log = Arc::default();
+    let seen = log.clone();
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut decoder = FrontendDecoder::new();
+        let mut buf = [0u8; 4096];
+        let mut parsed = String::new();
+        let note = |label: String| seen.lock().unwrap().push((label, Instant::now()));
+        let tag_for = |sql: &str| -> &'static [u8] {
+            if sql == "COMMIT" {
+                b"COMMIT\0"
+            } else {
+                b"SELECT 1\0"
+            }
+        };
+        loop {
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                note("eof".to_string());
+                return;
+            }
+            decoder.push(&buf[..n]);
+            while let Some(frame) = decoder.next_frame().unwrap() {
+                let mut out = Vec::new();
+                match frame {
+                    FrontendFrame::Startup(s) => {
+                        assert!(matches!(s.kind(), StartupKind::Startup { .. }));
+                        note("startup".to_string());
+                        out.extend_from_slice(&encode_message(b'R', &0u32.to_be_bytes()));
+                        out.extend_from_slice(&encode_message(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+                        out.extend_from_slice(&encode_message(b'Z', b"I"));
+                    }
+                    FrontendFrame::Message(m) => match m.kind() {
+                        FrontendKind::Query => {
+                            let sql = m.query_sql().unwrap().to_string();
+                            note(format!("Query:{sql}"));
+                            out.extend_from_slice(&encode_message(b'C', tag_for(&sql)));
+                            out.extend_from_slice(&encode_message(b'Z', b"I"));
+                        }
+                        FrontendKind::Parse => {
+                            parsed = m.parse_sql().unwrap().1.to_string();
+                            note(format!("Parse:{parsed}"));
+                            out.extend_from_slice(&encode_message(b'1', &[]));
+                        }
+                        FrontendKind::Bind => {
+                            note("Bind".to_string());
+                            out.extend_from_slice(&encode_message(b'2', &[]));
+                        }
+                        FrontendKind::Execute => {
+                            note("Execute".to_string());
+                            out.extend_from_slice(&encode_message(b'C', tag_for(&parsed)));
+                        }
+                        FrontendKind::Sync => {
+                            note("Sync".to_string());
+                            out.extend_from_slice(&encode_message(b'Z', b"I"));
+                        }
+                        FrontendKind::Terminate => {
+                            note("Terminate".to_string());
+                            return;
+                        }
+                        other => note(format!("{other:?}")),
+                    },
+                }
+                // The client may be gone by now, which is what some tests want.
+                let _ = sock.write_all(&out).await;
+            }
+        }
+    });
+    (addr, log, task)
 }

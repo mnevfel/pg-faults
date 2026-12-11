@@ -2,7 +2,7 @@
 
 A fault-injection proxy for PostgreSQL tests: it sits between a client and the server, understands the wire protocol, and will apply faults by message type, such as dropping the server's reply to a COMMIT.
 
-**Status: work in progress, not released.** The frame layer, COMMIT recognition, the proxy and the fault rules exist. There is no command-line tool yet, and nothing is published to crates.io.
+**Status: work in progress, not released.** The frame layer, COMMIT recognition, the proxy, the fault rules and a command-line tool exist. Nothing is published to crates.io.
 
 ## What exists today
 
@@ -13,6 +13,7 @@ A fault-injection proxy for PostgreSQL tests: it sits between a client and the s
 - Rules: a `Matcher` (message kind, direction, n-th occurrence) and an `Action` (drop the reply to a COMMIT, cut, delay). See the next section.
 - A seed for reproducible runs: probabilistic rules and jittered delays draw from a small built-in generator (SplitMix64), so the same seed and the same conversation give the same faults.
 - Events: a callback or a channel reports every connection, every fault that was applied and how each connection ended.
+- A `pg-faults` command that runs the proxy with rules written as short text specs, and prints the events as text or JSON lines.
 
 ```rust
 use pg_faults::{BackendDecoder, CommitWatcher, encode_message};
@@ -114,17 +115,73 @@ Narrow a matcher with `.nth(n)` (only the n-th selected message of a connection,
 
 Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Proxy::events`) as `Event::Connected`, `Event::Fault` and, from `Proxy::run`, `Event::Closed` with the outcome of the connection, so a connection that fails is no longer silent. `Proxy::seed()` returns the seed in use, taken from the clock when none was set; log it to repeat a run.
 
+## Command line
+
+The `pg-faults` binary is the same proxy with rules given as text. It adds no dependencies to the library.
+
+```sh
+cargo install --git https://github.com/mnevfel/pg-faults
+pg-faults --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432 \
+  --rule 'drop-commit-reply,conn=1,name=lost reply' \
+  --rule 'delay:query:50ms-200ms,p=0.3' \
+  --seed 7
+```
+
+Point the client at port 6432 with `sslmode=disable` or `sslmode=prefer`. The proxy speaks plain TCP and answers `SSLRequest` and `GSSENCRequest` with `N`, so `sslmode=require` and stricter fail by design. Both `--help` and the Limits section below say so.
+
+| Flag | Meaning |
+| --- | --- |
+| `--listen <addr>` | where to accept clients; port 0 picks a free one and the address is printed |
+| `--upstream <addr>` | the PostgreSQL server, `host:port` |
+| `--rule <spec>` | a fault rule; repeat it for several. They are checked in the order given and the first that applies acts |
+| `--seed <n>` | seed for probabilistic rules and random delays. Without it the seed comes from the clock and is printed at start |
+| `--json` | one JSON object per line instead of text |
+
+Events go to stderr, one line each. A run that loses the reply to a COMMIT looks like this:
+
+```text
+listening on 127.0.0.1:6432, upstream 127.0.0.1:5432, 2 rules, seed 7 (repeat the run with --seed 7)
++0.000s conn 1 connected from 127.0.0.1:54977
++0.001s conn 1 fault: drop_reply on backend CommandComplete (rule 0 "lost reply", occurrence 1)
++0.001s conn 1 closed: 2 frames to the server, 3 frames to the client, 1 encryption request declined, 1 fault, 2 frames swallowed, cut by a rule
+```
+
+With `--json` the same fault is `{"event":"fault","t_ms":1,"connection":1,"rule":0,"name":"lost reply","direction":"backend","message":"CommandComplete","occurrence":1,"fault":"drop_reply","delay_us":null}`. The other events are `listening`, `connected` and `closed`. `t_ms` counts from the start of the process.
+
+### Rule specs
+
+A spec is an action with its target, then options, separated by commas:
+
+```text
+drop-commit-reply
+drop-reply:<target>
+cut-before:<target>
+cut-after:<target>
+delay:<target>:<time>          time is 50ms, 2s or a range such as 50ms-200ms
+```
+
+A target is `frontend` or `backend` (every message in that direction), `commit_complete`, `commit_request`, `command_complete=<tag>`, or a message kind in snake case such as `query`, `parse`, `ready_for_query` or `error_response`. Kinds that exist in both directions are written `frontend.copy_data` and `backend.copy_data`. A target may end in `@N` (the N-th such message of a connection, from 1) or `@N+` (the N-th and every later one). Options are `p=<0 to 1>`, `name=<text>` and `conn=<n>`, the last one limiting the rule to the n-th connection the proxy accepts. That matters for retries: without `conn=1`, the connection a client opens after the fault is faulted again.
+
+| Spec | Does |
+| --- | --- |
+| `drop-commit-reply,conn=1` | the first connection loses the reply to its COMMIT after the server committed; later connections are untouched |
+| `cut-after:commit_complete@2` | the second COMMIT reply of a connection arrives, then the connection is cut |
+| `cut-before:commit_request` | the COMMIT never reaches the server, which rolls the transaction back |
+| `delay:query:50ms-200ms,p=0.3` | one `Query` in three waits 50 to 200 ms |
+
+`pg-faults --help` has the full grammar. In code the same text is `"cut-after:commit_complete@2".parse::<Rule>()`; see the `spec` module for the grammar and `SpecError` for what can go wrong.
+
 ## Why
 
 When a connection dies while COMMIT is in flight, the client cannot know whether the transaction committed. The server may have committed and the reply may be lost, or the COMMIT may never have arrived. Code that retries blindly can apply a change twice. Testing that case needs a fault at exactly the right message, which a protocol-blind TCP proxy cannot do. pg-faults parses the frames so a rule can say "drop the reply to COMMIT" instead of "cut after N bytes".
 
 ## Planned
 
-Not built yet: a small command-line tool; an example with a Rust client that shows the lost-COMMIT case.
+Not built yet: an example with a Rust client that shows the lost-COMMIT case.
 
 ## Limits
 
-- Plain TCP only. `SSLRequest` and `GSSENCRequest` are answered with `N`, so a client that requires TLS (`sslmode=require` or stricter) cannot connect through the proxy. Use `sslmode=disable` or `prefer`.
+- Plain TCP only. `SSLRequest` and `GSSENCRequest` are answered with `N`, so a client that requires TLS (`sslmode=require` or stricter) cannot connect through the proxy. Use `sslmode=disable` or `prefer`. This holds for the command line as well.
 - Protocol 3 only. A startup message for another major version ends the connection with an error.
 - The default length limit for a frame is 16 MiB (PostgreSQL allows 1 GiB). A larger frame ends the connection; raise the limit with `with_max_frame_len`.
 - COMMIT recognition on the client side reads SQL text. It does not see a COMMIT inside a multi-statement string, behind SQL comments, or `COMMIT PREPARED`. The server-side `CommitWatcher` has no such blind spot but sees a COMMIT only after the server has answered.

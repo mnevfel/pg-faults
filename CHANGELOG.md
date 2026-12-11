@@ -16,4 +16,5 @@ Nothing is released yet.
 - Events: `Proxy::with_event_handler` and `Proxy::events` report connections, applied faults and, from `Proxy::run`, how each connection ended.
 - `Rule::on_connection(n)` limits a rule to one connection, so a retry on a new connection is not faulted again.
 - Rule specs as text: `"cut-after:commit_complete@2,p=0.3".parse::<Rule>()`, with `SpecError` and the grammar in the `spec` module docs.
+- The `pg-faults` command: `--listen`, `--upstream`, `--rule` (repeatable), `--seed`, `--json`; event lines on stderr as text or one JSON object per line. No new dependency. The help and the README say that `sslmode=require` cannot work through the proxy.
 - `ConnectionStats` gained `faults`, `swallowed_frames` and `cut`.
