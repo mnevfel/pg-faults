@@ -84,6 +84,9 @@ impl Session {
         };
         let mut fired = false;
         for (index, rule) in self.rules.iter().enumerate() {
+            if rule.connection().is_some_and(|n| n != self.connection) {
+                continue;
+            }
             let matcher = rule.matcher();
             if matcher.direction() != direction || !selects(matcher) {
                 continue;

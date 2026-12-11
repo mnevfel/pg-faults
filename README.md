@@ -110,7 +110,7 @@ Narrow a matcher with `.nth(n)` (only the n-th selected message of a connection,
 | `Action::CutBefore` | closes the connection without forwarding the message: on a COMMIT, the server never gets it and rolls the transaction back |
 | `Action::delay(d)`, `Action::delay_between(min, max)` | holds the message back before forwarding it. **It holds the other direction too**: see Limits. |
 
-`Rule::drop_commit_reply()` and `Rule::cut_after(direction, n)` are shortcuts. `.with_probability(p)` makes a rule apply to a selected message only with probability `p`, drawn from the seed. `.named(..)` puts a name into the fault events.
+`Rule::drop_commit_reply()` and `Rule::cut_after(direction, n)` are shortcuts. `.with_probability(p)` makes a rule apply to a selected message only with probability `p`, drawn from the seed. `.on_connection(n)` limits a rule to the n-th connection the proxy accepted, so the connection a client opens after the fault is left alone. `.named(..)` puts a name into the fault events.
 
 Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Proxy::events`) as `Event::Connected`, `Event::Fault` and, from `Proxy::run`, `Event::Closed` with the outcome of the connection, so a connection that fails is no longer silent. `Proxy::seed()` returns the seed in use, taken from the clock when none was set; log it to repeat a run.
 

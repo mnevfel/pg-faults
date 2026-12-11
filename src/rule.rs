@@ -326,6 +326,7 @@ pub struct Rule {
     matcher: Matcher,
     action: Action,
     probability: f64,
+    connection: Option<u64>,
 }
 
 impl Rule {
@@ -341,6 +342,7 @@ impl Rule {
             matcher,
             action,
             probability: 1.0,
+            connection: None,
         })
     }
 
@@ -386,6 +388,23 @@ impl Rule {
         self
     }
 
+    /// Limits the rule to the n-th connection the proxy accepted, counted from
+    /// 1 (the number that [`FaultEvent::connection`](crate::FaultEvent) carries).
+    ///
+    /// On every other connection the rule is out of play: it counts nothing and
+    /// draws nothing from the seeded generator. This is what lets a retry
+    /// through: the first connection loses its COMMIT reply, the connection the
+    /// client opens next is left alone.
+    ///
+    /// # Panics
+    ///
+    /// If `n` is 0.
+    pub fn on_connection(mut self, n: u64) -> Self {
+        assert!(n >= 1, "connections are counted from 1");
+        self.connection = Some(n);
+        self
+    }
+
     /// The name given with [`named`](Self::named).
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
@@ -405,5 +424,11 @@ impl Rule {
     /// 1.0 by default.
     pub fn probability(&self) -> f64 {
         self.probability
+    }
+
+    /// The connection set with [`on_connection`](Self::on_connection); `None`
+    /// when the rule applies to every connection.
+    pub fn connection(&self) -> Option<u64> {
+        self.connection
     }
 }

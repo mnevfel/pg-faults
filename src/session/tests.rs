@@ -458,3 +458,40 @@ fn a_delay_built_by_hand_with_its_ends_swapped_waits_the_shorter_one() {
         Some(Duration::from_millis(30))
     );
 }
+
+#[test]
+fn a_rule_limited_to_one_connection_fires_only_there() {
+    let rules = vec![Rule::drop_commit_reply().on_connection(1)];
+    let mut first = session_seeded(rules.clone(), 1, 1);
+    let mut second = session_seeded(rules, 1, 2);
+    assert!(fired(&first.backend(&tag("COMMIT"))));
+    let step = second.backend(&tag("COMMIT"));
+    assert!(!fired(&step));
+    assert!(step.forward);
+}
+
+#[test]
+fn a_rule_for_another_connection_does_not_use_up_a_draw() {
+    // Rule 0 belongs to connection 1 and has a probability. On every other
+    // connection it must not draw, so rule 1 sees the draws it would see alone.
+    let half = || Rule::cut_after(Direction::Backend, 1).with_probability(0.5);
+    let alone = pattern(vec![half()]);
+    let behind_other = pattern(vec![half().on_connection(1), half()]);
+    assert_eq!(alone[1..], behind_other[1..]);
+    assert!(alone.contains(&true) && alone.contains(&false));
+}
+
+fn pattern(rules: Vec<Rule>) -> Vec<bool> {
+    (1..=40)
+        .map(|connection| {
+            let mut s = session_seeded(rules.clone(), 9, connection);
+            fired(&s.backend(&data_row()))
+        })
+        .collect()
+}
+
+#[test]
+#[should_panic(expected = "counted from 1")]
+fn connection_zero_is_refused() {
+    let _ = Rule::drop_commit_reply().on_connection(0);
+}

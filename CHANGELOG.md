@@ -14,4 +14,5 @@ Nothing is released yet.
 - Rules: `Matcher` (kind, direction, n-th occurrence, command tag, bare COMMIT request) and `Action` (`DropReply`, `CutAfter`, `CutBefore`, `Delay`), `Rule::drop_commit_reply` and `Rule::cut_after`, probabilities per rule.
 - A seed for probabilistic rules and jittered delays, from a built-in SplitMix64 generator (no new dependency).
 - Events: `Proxy::with_event_handler` and `Proxy::events` report connections, applied faults and, from `Proxy::run`, how each connection ended.
+- `Rule::on_connection(n)` limits a rule to one connection, so a retry on a new connection is not faulted again.
 - `ConnectionStats` gained `faults`, `swallowed_frames` and `cut`.
