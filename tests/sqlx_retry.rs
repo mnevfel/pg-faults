@@ -25,9 +25,70 @@ use sqlx::{Connection, Executor, PgConnection};
 use std::str::FromStr;
 use tokio::task::JoinHandle;
 
+/// The test server's options, or `None` (after a note) when none is configured.
+fn server_options() -> Option<PgConnectOptions> {
+    let Ok(url) = std::env::var("PG_FAULTS_TEST_URL") else {
+        eprintln!("skipped: PG_FAULTS_TEST_URL is not set");
+        return None;
+    };
+    // No TLS feature is compiled into sqlx here, and the proxy declines
+    // encryption anyway, so both sides ask for a plain connection.
+    Some(
+        PgConnectOptions::from_str(&url)
+            .expect("PG_FAULTS_TEST_URL is a postgres:// URL")
+            .ssl_mode(PgSslMode::Disable),
+    )
+}
+
+async fn table_exists(conn: &mut PgConnection, table: &str) -> bool {
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(table)
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+/// Prefix of every table these tests create. Used to find leftovers.
+const TABLE_PREFIX: &str = "pg_faults_retry_";
+
+/// A table older than this is a leftover of a run that was killed.
+const STALE_AFTER_SECS: u64 = 3600;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Drops the tables of killed earlier runs: ours by prefix, and old enough
+/// (the creation time is the last part of the name) that no live run owns them.
+async fn sweep_stale_tables(conn: &mut PgConnection) {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_tables \
+         WHERE schemaname = current_schema() AND tablename LIKE 'pg\\_faults\\_retry\\_%'",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    for table in tables {
+        let created = table.rsplit('_').next().and_then(|t| t.parse::<u64>().ok());
+        if created.is_some_and(|c| unix_now().saturating_sub(c) > STALE_AFTER_SECS) {
+            conn.execute(&*format!("DROP TABLE IF EXISTS {table}"))
+                .await
+                .unwrap();
+        }
+    }
+}
+
 /// Everything one scenario needs: the app's options (through the proxy), a
 /// direct connection that says what the server really holds, and the table.
+///
+/// The table is dropped when the scenario is dropped, so it goes away when an
+/// assertion fails or the test panics. A run that is killed outright cannot
+/// clean up; its tables are swept by the next run (`sweep_stale_tables`).
 struct Scenario {
+    server: PgConnectOptions,
     app: PgConnectOptions,
     direct: PgConnection,
     table: String,
@@ -37,15 +98,7 @@ struct Scenario {
 impl Scenario {
     /// Returns `None` (after a note) when no test database is configured.
     async fn start(name: &str, unique_key: bool) -> Option<Self> {
-        let Ok(url) = std::env::var("PG_FAULTS_TEST_URL") else {
-            eprintln!("skipped: PG_FAULTS_TEST_URL is not set");
-            return None;
-        };
-        // No TLS feature is compiled into sqlx here, and the proxy declines
-        // encryption anyway, so both sides ask for a plain connection.
-        let server = PgConnectOptions::from_str(&url)
-            .expect("PG_FAULTS_TEST_URL is a postgres:// URL")
-            .ssl_mode(PgSslMode::Disable);
+        let server = server_options()?;
 
         let proxy = Proxy::bind(
             "127.0.0.1:0",
@@ -59,25 +112,29 @@ impl Scenario {
         let app = server.clone().host("127.0.0.1").port(proxy_port);
 
         let mut direct = PgConnection::connect_with(&server).await.unwrap();
-        let table = format!("pg_faults_retry_{name}_{}", std::process::id());
+        sweep_stale_tables(&mut direct).await;
+        // The process id keeps two runs against one database apart; the time
+        // tells the sweep how old a leftover is.
+        let table = format!("{TABLE_PREFIX}{name}_{}_{}", std::process::id(), unix_now());
         let unique = if unique_key { "UNIQUE" } else { "" };
-        direct
-            .execute(&*format!("DROP TABLE IF EXISTS {table}"))
-            .await
-            .unwrap();
-        direct
-            .execute(&*format!(
-                "CREATE TABLE {table} (id bigserial PRIMARY KEY, \
-                 order_ref text NOT NULL {unique}, item text NOT NULL)"
-            ))
-            .await
-            .unwrap();
-        Some(Self {
+        // Built before the CREATE so a failing CREATE still drops what it made.
+        let mut scenario = Self {
+            server,
             app,
             direct,
             table,
             proxy,
-        })
+        };
+        scenario
+            .direct
+            .execute(&*format!(
+                "CREATE TABLE {} (id bigserial PRIMARY KEY, \
+                 order_ref text NOT NULL {unique}, item text NOT NULL)",
+                scenario.table
+            ))
+            .await
+            .unwrap();
+        Some(scenario)
     }
 
     /// Rows the server holds for an order reference, read past the proxy.
@@ -91,13 +148,41 @@ impl Scenario {
         .await
         .unwrap()
     }
+}
 
-    async fn finish(mut self) {
+impl Drop for Scenario {
+    fn drop(&mut self) {
         self.proxy.abort();
-        self.direct
-            .execute(&*format!("DROP TABLE {}", self.table))
-            .await
-            .unwrap();
+        // Drop cannot await, and it may run while a panic unwinds, so it must
+        // not panic itself: a thread with its own runtime does the cleanup
+        // and a failure is reported on stderr.
+        let server = self.server.clone();
+        let table = self.table.clone();
+        let cleanup = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            runtime.block_on(async {
+                let mut conn = PgConnection::connect_with(&server)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // A connection of the test that is still closing could hold a lock.
+                conn.execute("SET lock_timeout = '5s'")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                conn.execute(&*format!("DROP TABLE IF EXISTS {table}"))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<(), String>(())
+            })
+        });
+        if let Ok(Err(error)) | Err(error) = cleanup
+            .join()
+            .map_err(|_| "the cleanup thread panicked".to_string())
+        {
+            eprintln!("could not drop {}: {error}", self.table);
+        }
     }
 }
 
@@ -146,8 +231,6 @@ async fn naive_retry_stores_the_order_twice() {
         .await
         .expect("the retry goes through a healthy connection");
     assert_eq!(s.rows_for("order-1").await, 2, "one order, stored twice");
-
-    s.finish().await;
 }
 
 #[tokio::test]
@@ -171,8 +254,6 @@ async fn naive_retry_hits_a_unique_violation_for_an_order_that_exists() {
     assert_eq!(database.code().as_deref(), Some("23505"));
     // The user is told the order failed twice. It exists once.
     assert_eq!(s.rows_for("order-1").await, 1);
-
-    s.finish().await;
 }
 
 #[tokio::test]
@@ -195,6 +276,69 @@ async fn retry_with_an_idempotency_key_is_safe() {
         .expect("the retry is accepted");
     assert_eq!(inserted, 0, "the key was already recorded");
     assert_eq!(s.rows_for("order-1").await, 1);
+}
 
-    s.finish().await;
+#[tokio::test]
+async fn a_failing_test_leaves_no_table_behind() {
+    let Some(server) = server_options() else {
+        return;
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // A task that panics after the table exists, as a failed assertion would.
+    // The panic message on stderr is expected.
+    let failing = tokio::spawn(async move {
+        let s = Scenario::start("panics", false).await.unwrap();
+        sender.send(s.table.clone()).unwrap();
+        panic!("a failed assertion in the middle of a scenario");
+    });
+    assert!(failing.await.unwrap_err().is_panic());
+
+    let table = receiver.recv().unwrap();
+    let mut direct = PgConnection::connect_with(&server).await.unwrap();
+    let leaked = table_exists(&mut direct, &table).await;
+    if leaked {
+        direct
+            .execute(&*format!("DROP TABLE {table}"))
+            .await
+            .unwrap();
+    }
+    assert!(!leaked, "{table} was left behind by a panicking test");
+}
+
+#[tokio::test]
+async fn a_table_left_by_a_killed_run_is_swept_at_the_next_start() {
+    let Some(server) = server_options() else {
+        return;
+    };
+    let mut direct = PgConnection::connect_with(&server).await.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Same naming as a scenario's table: what a killed run leaves is two
+    // hours old, what a concurrent run holds right now is not.
+    let stale = format!("pg_faults_retry_sweep_1_{}", now - 7200);
+    let fresh = format!("pg_faults_retry_sweep_2_{now}");
+    for table in [&stale, &fresh] {
+        direct
+            .execute(&*format!("CREATE TABLE IF NOT EXISTS {table} (id int)"))
+            .await
+            .unwrap();
+    }
+
+    let s = Scenario::start("sweeps", false).await.unwrap();
+    let stale_left = table_exists(&mut direct, &stale).await;
+    let fresh_left = table_exists(&mut direct, &fresh).await;
+    drop(s);
+    for table in [&stale, &fresh] {
+        direct
+            .execute(&*format!("DROP TABLE IF EXISTS {table}"))
+            .await
+            .unwrap();
+    }
+    assert!(!stale_left, "{stale} should have been dropped");
+    assert!(
+        fresh_left,
+        "{fresh} belongs to a run that may still be going"
+    );
 }
