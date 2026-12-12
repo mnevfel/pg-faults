@@ -9,6 +9,8 @@ repository = "https://github.com/mnevfel/pg-faults"
 readme = "README.md"
 keywords = ["postgres", "postgresql", "proxy", "fault-injection", "testing"]
 categories = ["development-tools::testing", "database"]
+include = ["/src", "/tests", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+# Remove this line on the day 0.1.0 is published.
 publish = false
 
 [[bin]]
