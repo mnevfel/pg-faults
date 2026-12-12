@@ -1,6 +1,6 @@
 # Contributing
 
-The project is a work in progress and not released yet. Bug reports and small fixes are welcome.
+Bug reports and small fixes are welcome.
 
 Before you open an issue, look at the open ones and at the Limits section of the README. A useful report has the version, the smallest way to reproduce the problem, and what you expected instead.
 
@@ -10,11 +10,9 @@ Pull requests:
 
 - One change per pull request.
 - Add a test that fails before the change and passes after it.
-- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass (the tests that need a server are skipped without one; run them when your change touches the proxy).
 - Follow the style of the code around your change.
 
-The tests in `tests/postgres.rs` run against a real server when `PG_FAULTS_TEST_URL` is set, for example `postgres://postgres@127.0.0.1:5432/postgres` (a user that needs no password).
-
-I read issues in batches, usually within a week. A single reminder after two weeks is fine.
+The tests in `tests/postgres.rs` and `tests/sqlx_retry.rs` run against a real server when `PG_FAULTS_TEST_URL` is set, for example `postgres://postgres@127.0.0.1:5432/postgres` (a user that needs no password).
 
 Contributions are released under the repository's MIT license.
