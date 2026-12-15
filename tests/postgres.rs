@@ -13,6 +13,7 @@ use pg_faults::message::{BackendKind, TransactionStatus};
 use pg_faults::{Action, CommitReply, CommitWatcher, Matcher, Proxy, Rule, encode_message};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 struct Target {
     host_port: String,
     user: String,
@@ -225,37 +226,121 @@ fn sqlstate(frames: &[pg_faults::BackendMessage]) -> Option<String> {
     None
 }
 
-/// A table name no other test, and no other run against the same database at
-/// the same time, uses.
-fn table_name(test: &str) -> String {
-    format!("pg_faults_{test}_{}", std::process::id())
+/// Prefix of every table these tests create. Used to find leftovers.
+const TABLE_PREFIX: &str = "pg_faults_wire_";
+
+/// A table older than this is a leftover of a run that was killed.
+const STALE_AFTER_SECS: u64 = 3600;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
-/// Creates a table with a primary key; the key makes a second insert of the
-/// same id wait for, and then collide with, an earlier transaction.
-async fn fresh_table(witness: &mut Client, name: &str) {
-    run(witness, &format!("DROP TABLE IF EXISTS {name}")).await;
-    let created = run(
-        witness,
-        &format!("CREATE TABLE {name} (id int PRIMARY KEY)"),
-    )
-    .await;
-    assert_eq!(sqlstate(&created), None);
+/// Drops the tables of killed earlier runs: ours by prefix, and old enough
+/// (the creation time is the last part of the name) that no live run owns them.
+async fn sweep_stale_tables(witness: &mut Client) {
+    let sweep = format!(
+        "DO $$ DECLARE r record; BEGIN \
+         FOR r IN SELECT tablename FROM pg_tables \
+           WHERE schemaname = current_schema() \
+             AND tablename LIKE 'pg\\_faults\\_wire\\_%' \
+             AND CASE WHEN tablename ~ '_[0-9]+$' \
+                 THEN substring(tablename from '[0-9]+$')::bigint END \
+                 < {} \
+         LOOP EXECUTE format('DROP TABLE IF EXISTS %I', r.tablename); END LOOP; \
+         END $$",
+        unix_now() - STALE_AFTER_SECS
+    );
+    if let Some(code) = sqlstate(&run(witness, &sweep).await) {
+        eprintln!("could not sweep old test tables: SQLSTATE {code}");
+    }
+}
+
+/// A table of one test. It is dropped when the guard goes out of scope, so it
+/// goes away when an assertion fails or the test panics. A run that is killed
+/// outright cannot clean up; its tables are swept by the next run
+/// (`sweep_stale_tables`).
+struct TestTable {
+    name: String,
+    target: Target,
+}
+
+impl std::fmt::Display for TestTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+impl TestTable {
+    /// Creates a table with a primary key; the key makes a second insert of
+    /// the same id wait for, and then collide with, an earlier transaction.
+    ///
+    /// The name carries the process id, which keeps two runs against one
+    /// database apart, and the time, which tells the sweep how old a leftover
+    /// is.
+    async fn create(target: &Target, test: &str, witness: &mut Client) -> Self {
+        sweep_stale_tables(witness).await;
+        // Built before the CREATE so a failing CREATE still drops what it made.
+        let table = Self {
+            name: format!("{TABLE_PREFIX}{test}_{}_{}", std::process::id(), unix_now()),
+            target: target.clone(),
+        };
+        let created = run(
+            witness,
+            &format!("CREATE TABLE {table} (id int PRIMARY KEY)"),
+        )
+        .await;
+        assert_eq!(sqlstate(&created), None);
+        table
+    }
+}
+
+impl Drop for TestTable {
+    fn drop(&mut self) {
+        // Drop cannot await, and it may run while a panic unwinds, so it must
+        // not panic itself: a thread with its own runtime does the cleanup
+        // and a failure is reported on stderr.
+        let target = self.target.clone();
+        let name = self.name.clone();
+        let cleanup = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            runtime.block_on(async {
+                let mut witness = direct(&target).await;
+                // A connection of the test that is still closing could hold a lock.
+                run(&mut witness, "SET lock_timeout = '5s'").await;
+                match sqlstate(&run(&mut witness, &format!("DROP TABLE IF EXISTS {name}")).await) {
+                    None => Ok(()),
+                    Some(code) => Err(format!("SQLSTATE {code}")),
+                }
+            })
+        });
+        if let Ok(Err(error)) | Err(error) = cleanup
+            .join()
+            .map_err(|_| "the cleanup thread panicked".to_string())
+        {
+            eprintln!("could not drop {}: {error}", self.name);
+        }
+    }
 }
 
 /// Inserts id 1 on the witness connection and reports the SQLSTATE of the
 /// failure, if any. If a transaction that inserted id 1 is still open this
 /// waits for it; 23505 means one of them committed.
-async fn insert_one(witness: &mut Client, table: &str) -> Option<String> {
+async fn insert_one(witness: &mut Client, table: &TestTable) -> Option<String> {
     sqlstate(&run(witness, &format!("INSERT INTO {table} VALUES (1)")).await)
 }
 
 #[tokio::test]
 async fn a_lost_commit_reply_leaves_the_transaction_committed() {
     let t = target_or_skip!();
-    let table = &table_name("lost_reply");
     let mut witness = direct(&t).await;
-    fresh_table(&mut witness, table).await;
+    let table = TestTable::create(&t, "lost_reply", &mut witness).await;
 
     let (mut client, proxy) = connected_with(&t, vec![Rule::drop_commit_reply()]).await;
     run(&mut client, "BEGIN").await;
@@ -269,18 +354,16 @@ async fn a_lost_commit_reply_leaves_the_transaction_committed() {
 
     // The server committed: inserting the same key again is a duplicate.
     assert_eq!(
-        insert_one(&mut witness, table).await.as_deref(),
+        insert_one(&mut witness, &table).await.as_deref(),
         Some("23505")
     );
-    run(&mut witness, &format!("DROP TABLE {table}")).await;
 }
 
 #[tokio::test]
 async fn a_lost_commit_reply_in_the_extended_protocol_leaves_the_transaction_committed() {
     let t = target_or_skip!();
-    let table = &table_name("lost_reply_ext");
     let mut witness = direct(&t).await;
-    fresh_table(&mut witness, table).await;
+    let table = TestTable::create(&t, "lost_reply_ext", &mut witness).await;
 
     let (mut client, proxy) = connected_with(&t, vec![Rule::drop_commit_reply()]).await;
     run(&mut client, "BEGIN").await;
@@ -300,18 +383,16 @@ async fn a_lost_commit_reply_in_the_extended_protocol_leaves_the_transaction_com
     assert!(proxy.await.unwrap().unwrap().cut);
 
     assert_eq!(
-        insert_one(&mut witness, table).await.as_deref(),
+        insert_one(&mut witness, &table).await.as_deref(),
         Some("23505")
     );
-    run(&mut witness, &format!("DROP TABLE {table}")).await;
 }
 
 #[tokio::test]
 async fn a_commit_cut_before_it_is_sent_is_rolled_back() {
     let t = target_or_skip!();
-    let table = &table_name("cut_before");
     let mut witness = direct(&t).await;
-    fresh_table(&mut witness, table).await;
+    let table = TestTable::create(&t, "cut_before", &mut witness).await;
 
     let rule = Rule::new(Matcher::commit_request(), Action::CutBefore).unwrap();
     let (mut client, proxy) = connected_with(&t, vec![rule]).await;
@@ -323,8 +404,7 @@ async fn a_commit_cut_before_it_is_sent_is_rolled_back() {
 
     // The insert of the cut transaction holds the key until the server notices
     // the dead connection and rolls it back; then this insert goes through.
-    assert_eq!(insert_one(&mut witness, table).await, None);
-    run(&mut witness, &format!("DROP TABLE {table}")).await;
+    assert_eq!(insert_one(&mut witness, &table).await, None);
 }
 
 #[tokio::test]
@@ -353,4 +433,66 @@ async fn a_delayed_query_still_completes_and_takes_the_time() {
     let stats = proxy.await.unwrap().expect("clean end");
     assert_eq!(stats.faults, 1);
     assert!(!stats.cut);
+}
+
+/// Whether a table exists, read past the proxy.
+async fn table_exists(witness: &mut Client, table: &str) -> bool {
+    sqlstate(&run(witness, &format!("SELECT 1 FROM {table}")).await).as_deref() != Some("42P01")
+}
+
+#[tokio::test]
+async fn a_failing_test_leaves_no_table_behind() {
+    let t = target_or_skip!();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let target = t.clone();
+    // A task that panics after the table exists, as a failed assertion would.
+    // The panic message on stderr is expected.
+    let failing = tokio::spawn(async move {
+        let mut witness = direct(&target).await;
+        let table = TestTable::create(&target, "panics", &mut witness).await;
+        sender.send(table.name.clone()).unwrap();
+        panic!("a failed assertion in the middle of a test");
+    });
+    assert!(failing.await.unwrap_err().is_panic());
+
+    let table = receiver.recv().unwrap();
+    let mut witness = direct(&t).await;
+    let leaked = table_exists(&mut witness, &table).await;
+    if leaked {
+        run(&mut witness, &format!("DROP TABLE {table}")).await;
+    }
+    assert!(!leaked, "{table} was left behind by a panicking test");
+}
+
+#[tokio::test]
+async fn a_table_left_by_a_killed_run_is_swept_at_the_next_start() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    let now = unix_now();
+    // Same naming as a test's table: what a killed run leaves is two hours
+    // old, what a concurrent run holds right now is not.
+    let stale = format!("{TABLE_PREFIX}sweep_1_{}", now - 7200);
+    let fresh = format!("{TABLE_PREFIX}sweep_2_{now}");
+    for table in [&stale, &fresh] {
+        run(
+            &mut witness,
+            &format!("CREATE TABLE IF NOT EXISTS {table} (id int)"),
+        )
+        .await;
+    }
+
+    let created = TestTable::create(&t, "sweeps", &mut witness).await;
+    let stale_left = table_exists(&mut witness, &stale).await;
+    let fresh_left = table_exists(&mut witness, &fresh).await;
+    drop(created);
+    run(
+        &mut witness,
+        &format!("DROP TABLE IF EXISTS {stale}, {fresh}"),
+    )
+    .await;
+    assert!(!stale_left, "{stale} should have been dropped");
+    assert!(
+        fresh_left,
+        "{fresh} belongs to a run that may still be going"
+    );
 }
