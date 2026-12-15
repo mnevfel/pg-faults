@@ -2,12 +2,14 @@
 
 A fault-injection proxy for PostgreSQL tests. It sits between a client and the server, parses the wire protocol, and applies faults by message type, for example by dropping the server's reply to a COMMIT.
 
-Status: version 0.1.0 is not published to crates.io yet, and the API can still change before it is.
+Status: version 0.1.0 is on [crates.io](https://crates.io/crates/pg-faults), with the API documented on [docs.rs](https://docs.rs/pg-faults). The API can still change before 1.0.
+
+As a library, for a Rust test suite: `cargo add pg-faults --dev`. As a command: `cargo install pg-faults`.
 
 ## Quick start
 
 ```sh
-cargo install --git https://github.com/mnevfel/pg-faults
+cargo install pg-faults
 pg-faults --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432 \
   --rule 'drop-commit-reply,conn=1,name=lost reply' --seed 7
 ```
@@ -260,7 +262,7 @@ The tests in `tests/postgres.rs` and `tests/sqlx_retry.rs` need a server and run
 PG_FAULTS_TEST_URL=postgres://postgres@127.0.0.1:5432/postgres cargo test --test postgres --test sqlx_retry
 ```
 
-The sqlx tests create tables named `pg_faults_retry_*` and drop them when a test ends, also when it fails. A run that is killed cannot clean up; the next run drops such tables once they are over an hour old.
+The sqlx tests create tables named `pg_faults_retry_*` and the wire tests tables named `pg_faults_wire_*`; both drop them when a test ends, also when it fails. A run that is killed cannot clean up; the next run drops such tables once they are over an hour old.
 
 See [CONTRIBUTING.md](https://github.com/mnevfel/pg-faults/blob/main/CONTRIBUTING.md) before opening a pull request.
 
