@@ -4,6 +4,10 @@ Versions follow semantic versioning. Dates are ISO dates.
 
 ## [0.1.1] - Unreleased
 
+### Fixed
+
+- `Proxy::run` no longer ends when `accept` fails for a reason that passes (`EMFILE`, `ENFILE`, `ECONNABORTED`, `ECONNRESET`, `ENOBUFS` and the network errors `accept(2)` lists as retryable). It reports `Event::AcceptFailed` and accepts again after 50 ms, doubling to at most 1 s while the errors keep coming. Other accept errors still end `run`. The command line prints the new event as text or as `{"event":"accept_failed",...}`.
+
 ### Documentation
 
 - `Matcher::commit_complete`, `Rule::drop_commit_reply` and the README Limits say that only an explicit `BEGIN` ... `COMMIT` is matched. A statement that commits by itself outside a transaction block (autocommit) is answered with its own tag and is not matched: use `Matcher::command_complete` with that tag, for example `INSERT 0 1`.

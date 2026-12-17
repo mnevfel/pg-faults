@@ -63,6 +63,18 @@ pub enum Event {
     },
     /// A rule fired.
     Fault(FaultEvent),
+    /// Accepting a connection failed for a reason that passes (no free file
+    /// descriptors, a client that reset before it was accepted) and
+    /// [`Proxy::run`](crate::Proxy::run) will try again after `retry_in`.
+    ///
+    /// An error that does not pass ends `run` instead and is not reported
+    /// here.
+    AcceptFailed {
+        /// What the operating system said.
+        error: std::io::Error,
+        /// How long `run` waits before it accepts again.
+        retry_in: Duration,
+    },
     /// A connection ended, with what it carried or why it failed.
     ///
     /// Sent by [`Proxy::run`](crate::Proxy::run) only: [`Proxy::accept_one`](crate::Proxy::accept_one)

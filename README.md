@@ -159,7 +159,7 @@ Narrow a matcher with `.nth(n)` (only the n-th selected message of a connection,
 
 `Rule::drop_commit_reply()` and `Rule::cut_after(direction, n)` are shortcuts. `.with_probability(p)` makes a rule apply to a selected message only with probability `p`, drawn from the seed. `.on_connection(n)` limits a rule to the n-th connection the proxy accepted, so the connection a client opens after the fault is left alone. `.named(..)` puts a name into the fault events.
 
-Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Proxy::events`) as `Event::Connected`, `Event::Fault` and, from `Proxy::run`, `Event::Closed` with the outcome of the connection, so a connection that fails is reported. `Proxy::seed()` returns the seed in use, taken from the clock when none was set; log it to repeat a run.
+Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Proxy::events`) as `Event::Connected`, `Event::Fault` and, from `Proxy::run`, `Event::Closed` with the outcome of the connection, so a connection that fails is reported. A transient accept error (no free file descriptors, a client that reset before it was accepted) is reported as `Event::AcceptFailed` and `Proxy::run` waits 50 ms, doubling to at most 1 s, and accepts again; other accept errors end `run`. `Proxy::seed()` returns the seed in use, taken from the clock when none was set; log it to repeat a run.
 
 ## Command line
 
@@ -182,7 +182,7 @@ The proxy answers `SSLRequest` and `GSSENCRequest` with `N`, so `sslmode=require
 | `--seed <n>` | seed for probabilistic rules and random delays. Without it the seed comes from the clock and is printed at start |
 | `--json` | one JSON object per line instead of text |
 
-Events go to stderr, one line each (see the Quick start for a sample).
+Events go to stderr, one line each (see the Quick start for a sample). A failed accept that will be retried is reported as well.
 
 With `--json` the same fault is `{"event":"fault","t_ms":1,"connection":1,"rule":0,"name":"lost reply","direction":"backend","message":"CommandComplete","occurrence":1,"fault":"drop_reply","delay_us":null}`. The other events are `listening`, `connected` and `closed`. `t_ms` counts from the start of the process.
 

@@ -14,7 +14,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
@@ -229,13 +229,25 @@ impl Proxy {
         serve_connection(client, self.settings.clone(), connection).await
     }
 
-    /// Serves connections until accepting fails.
+    /// Serves connections until accepting fails for good.
+    ///
+    /// An accept error that passes (no free file descriptors, a client that
+    /// reset before it was accepted) does not end the loop: it is reported as
+    /// [`Event::AcceptFailed`] and the proxy tries again after a short wait,
+    /// 50 ms at first, doubling to at most 1 s while the errors keep coming.
+    /// Any other accept error is returned.
     ///
     /// Each connection runs in its own task. How each one ended is reported
     /// as an [`Event::Closed`]; without a handler or channel it is discarded.
     pub async fn run(self) -> io::Result<()> {
         loop {
-            let (client, peer) = self.listener.accept().await?;
+            let (client, peer) = accept_retrying(
+                || self.listener.accept(),
+                &self.settings.events,
+                ACCEPT_RETRY_BASE,
+                ACCEPT_RETRY_CAP,
+            )
+            .await?;
             let connection = self.connections.fetch_add(1, Ordering::Relaxed) + 1;
             let settings = self.settings.clone();
             settings.events.emit(Event::Connected {
@@ -250,6 +262,116 @@ impl Proxy {
                     outcome,
                 });
             });
+        }
+    }
+}
+
+/// First wait after a failed accept, doubled for each failure in a row.
+const ACCEPT_RETRY_BASE: Duration = Duration::from_millis(50);
+/// Longest wait between two accept attempts.
+const ACCEPT_RETRY_CAP: Duration = Duration::from_secs(1);
+
+/// OS error codes of `accept` failures that pass, which `io::ErrorKind` does
+/// not name. Only the platforms whose numbers are known are listed; elsewhere
+/// the error kinds above them and `EMFILE`/`ENFILE` are all that is recognised.
+#[cfg(unix)]
+const TRANSIENT_OS_ERRORS: &[i32] = &[
+    24, // EMFILE: this process is out of file descriptors
+    23, // ENFILE: the system is out of file descriptors
+    #[cfg(target_os = "linux")]
+    105, // ENOBUFS
+    #[cfg(target_os = "linux")]
+    71, // EPROTO
+    #[cfg(target_os = "linux")]
+    100, // ENETDOWN
+    #[cfg(target_os = "linux")]
+    101, // ENETUNREACH
+    #[cfg(target_os = "linux")]
+    112, // EHOSTDOWN
+    #[cfg(target_os = "linux")]
+    113, // EHOSTUNREACH
+    #[cfg(target_os = "linux")]
+    92, // ENOPROTOOPT
+    #[cfg(target_os = "linux")]
+    95, // EOPNOTSUPP
+    #[cfg(target_os = "linux")]
+    64, // ENONET
+    #[cfg(target_os = "macos")]
+    55, // ENOBUFS
+    #[cfg(target_os = "macos")]
+    100, // EPROTO
+    #[cfg(target_os = "macos")]
+    50, // ENETDOWN
+    #[cfg(target_os = "macos")]
+    51, // ENETUNREACH
+    #[cfg(target_os = "macos")]
+    64, // EHOSTDOWN
+    #[cfg(target_os = "macos")]
+    65, // EHOSTUNREACH
+    #[cfg(target_os = "macos")]
+    42, // ENOPROTOOPT
+    #[cfg(target_os = "macos")]
+    102, // EOPNOTSUPP
+];
+
+#[cfg(not(unix))]
+const TRANSIENT_OS_ERRORS: &[i32] = &[];
+
+/// Whether a failed `accept` is worth another try.
+///
+/// Running out of file descriptors, a client that reset or gave up before it
+/// was accepted, a firewall that refuses one connection and the network errors
+/// that `accept(2)` lists as "retry" all pass. Anything else (a closed or
+/// invalid listener, a bad argument, an error this function does not know)
+/// ends [`Proxy::run`]: retrying a permanent error would only spin.
+fn is_transient_accept_error(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionAborted
+            | ConnectionReset
+            | ConnectionRefused
+            | TimedOut
+            | Interrupted
+            | WouldBlock
+            | OutOfMemory
+            | PermissionDenied
+    ) || e
+        .raw_os_error()
+        .is_some_and(|code| TRANSIENT_OS_ERRORS.contains(&code))
+}
+
+/// The wait after the `failures`-th failed accept in a row (counted from 1):
+/// `base`, doubled for each further failure, never more than `cap`.
+fn accept_retry_delay(base: Duration, cap: Duration, failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(31);
+    base.saturating_mul(1u32 << doublings).min(cap)
+}
+
+/// Accepts with `accept`, retrying after a transient error.
+///
+/// Each transient error is reported as [`Event::AcceptFailed`], then the task
+/// sleeps (see [`accept_retry_delay`]) and tries again. Any other error is
+/// returned at once.
+async fn accept_retrying<T, Fut>(
+    mut accept: impl FnMut() -> Fut,
+    events: &EventSink,
+    base: Duration,
+    cap: Duration,
+) -> io::Result<T>
+where
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    let mut failures = 0u32;
+    loop {
+        match accept().await {
+            Err(error) if is_transient_accept_error(&error) => {
+                failures = failures.saturating_add(1);
+                let retry_in = accept_retry_delay(base, cap, failures);
+                events.emit(Event::AcceptFailed { error, retry_in });
+                tokio::time::sleep(retry_in).await;
+            }
+            other => return other,
         }
     }
 }
@@ -442,3 +564,6 @@ async fn serve_connection(
     }
     Ok(stats)
 }
+
+#[cfg(test)]
+mod tests;

@@ -43,7 +43,8 @@ Options:
   -V, --version      print the version
 
 Events go to stderr, one line each: the listening address, every connection,
-every fault that was applied, and how every connection ended.
+every fault that was applied, how every connection ended, and an accept that
+failed for a passing reason (no free file descriptors, say) and is tried again.
 
 TLS:
   The proxy speaks plain TCP. It answers SSLRequest and GSSENCRequest with N, so
@@ -282,6 +283,20 @@ pub(crate) fn render(event: &Event, since: Duration, json: bool) -> Option<Strin
                 format!(
                     "{t} conn {} fault: {what} on {direction} {kind} (rule {}{label}, occurrence {})",
                     f.connection, f.rule, f.occurrence
+                )
+            }
+        }
+        Event::AcceptFailed { error, retry_in } => {
+            if json {
+                format!(
+                    r#"{{"event":"accept_failed","t_ms":{t_ms},"error":{},"retry_in_ms":{}}}"#,
+                    json_string(&error.to_string()),
+                    retry_in.as_millis()
+                )
+            } else {
+                format!(
+                    "{t} accept failed, trying again in {} ms: {error}",
+                    retry_in.as_millis()
                 )
             }
         }

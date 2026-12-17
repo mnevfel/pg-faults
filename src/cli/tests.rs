@@ -265,3 +265,20 @@ fn a_failed_connection_carries_the_error() {
     assert!(json.contains(r#"refused \"hard\""#), "{json}");
     assert!(json.ends_with("\"}"), "{json}");
 }
+
+#[test]
+fn a_failed_accept_says_when_it_is_tried_again() {
+    let event = Event::AcceptFailed {
+        error: std::io::Error::other("too many open files"),
+        retry_in: Duration::from_millis(100),
+    };
+    let since = Duration::from_millis(2500);
+    assert_eq!(
+        render(&event, since, false).unwrap(),
+        "+2.500s accept failed, trying again in 100 ms: too many open files"
+    );
+    assert_eq!(
+        render(&event, since, true).unwrap(),
+        r#"{"event":"accept_failed","t_ms":2500,"error":"too many open files","retry_in_ms":100}"#
+    );
+}
