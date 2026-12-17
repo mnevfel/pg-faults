@@ -65,7 +65,9 @@ Rule specs:
 
   Targets
     frontend, backend      every message from the client, or from the server
-    commit_complete        the server's CommandComplete with tag COMMIT
+    commit_complete        the server's CommandComplete with tag COMMIT: an
+                           explicit BEGIN..COMMIT only; an autocommit statement
+                           needs command_complete=<tag>, e.g. 'INSERT 0 1'
     commit_request         a client Query or Parse that is a bare COMMIT
     command_complete=<tag> a CommandComplete with exactly this tag
     <kind>                 a message kind: query, parse, bind, execute, sync,

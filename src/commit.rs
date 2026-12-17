@@ -8,9 +8,14 @@
 //!   the server will really commit (in a failed transaction COMMIT rolls back).
 //! * From the server side, [`CommitWatcher`] reads the backend stream and
 //!   reports the `CommandComplete` whose tag is `COMMIT` and the
-//!   `ReadyForQuery` that closes that command cycle. The server only sends that
-//!   tag when it committed, and it does not matter how the client asked
-//!   (simple query, extended protocol, several statements in one string).
+//!   `ReadyForQuery` that closes that command cycle. It does not matter how the
+//!   client asked (simple query, extended protocol, several statements in one
+//!   string). The tag answers a COMMIT statement, so it also comes for a COMMIT
+//!   sent with no transaction open: the server then commits nothing, sends a
+//!   `WARNING` (SQLSTATE 25P01) before the `CommandComplete`, and still tags it
+//!   `COMMIT`. It is never sent for a statement that commits by itself outside
+//!   BEGIN (autocommit): `INSERT` is answered `INSERT 0 1`, and so on. Only an
+//!   explicit COMMIT (or `END`) produces the tag.
 //!
 //! The server side is the reliable one; the client side is for rules that must
 //! act before the COMMIT reaches the server.
@@ -57,7 +62,13 @@ pub fn is_commit_request(message: &FrontendMessage) -> bool {
     }
 }
 
-/// True for the command tag the server sends after it committed a transaction.
+/// True for the command tag the server sends in answer to a COMMIT statement.
+///
+/// With a transaction open the server committed it. With none open it sends a
+/// `WARNING` and the same tag, and committed nothing. A statement that commits
+/// by itself outside BEGIN has its own tag (`INSERT 0 1`, ...) and is not
+/// matched; use [`Matcher::command_complete`](crate::Matcher::command_complete)
+/// for it.
 ///
 /// `COMMIT PREPARED` has its own tag and is not matched. A COMMIT issued in an
 /// aborted transaction is answered with `ROLLBACK` and is not matched either.
@@ -68,7 +79,8 @@ pub fn is_commit_tag(tag: &str) -> bool {
 /// A frame that belongs to the server's reply to a COMMIT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitReply {
-    /// The `CommandComplete` with tag `COMMIT`: the server committed.
+    /// The `CommandComplete` with tag `COMMIT`: the answer to a COMMIT
+    /// statement (the server committed, unless no transaction was open).
     CommandComplete,
     /// The first `ReadyForQuery` after it: the server is ready again.
     ReadyForQuery,

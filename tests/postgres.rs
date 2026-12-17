@@ -182,6 +182,97 @@ async fn commit_in_a_failed_transaction_is_a_rollback_reply() {
 }
 
 #[tokio::test]
+async fn a_commit_with_no_open_transaction_still_gets_the_commit_tag() {
+    let t = target_or_skip!();
+    let (mut client, proxy) = connected(&t).await;
+
+    // Nothing was begun, so there is nothing to commit. The server warns and
+    // answers with the same CommandComplete tag as for a real commit.
+    let mut watcher = CommitWatcher::new();
+    let commit = run(&mut client, "COMMIT").await;
+    let kinds: Vec<_> = commit.iter().map(|m| m.kind()).collect();
+    assert_eq!(
+        kinds,
+        [
+            BackendKind::NoticeResponse,
+            BackendKind::CommandComplete,
+            BackendKind::ReadyForQuery
+        ]
+    );
+    assert_eq!(field(&commit[0], b'S').as_deref(), Some("WARNING"));
+    assert_eq!(field(&commit[0], b'C').as_deref(), Some("25P01"));
+    assert_eq!(commit[1].command_tag(), Some("COMMIT"));
+    let marks: Vec<_> = commit.iter().filter_map(|m| watcher.observe(m)).collect();
+    assert_eq!(
+        marks,
+        [CommitReply::CommandComplete, CommitReply::ReadyForQuery]
+    );
+    assert_eq!(last_status(&commit), Some(TransactionStatus::Idle));
+
+    client.send(&terminate()).await;
+    proxy.await.unwrap().expect("clean end");
+}
+
+#[tokio::test]
+async fn a_commit_rule_also_fires_on_a_commit_with_no_open_transaction() {
+    let t = target_or_skip!();
+    let (mut client, proxy) = connected_with(&t, vec![Rule::drop_commit_reply()]).await;
+
+    client.send(&query("COMMIT")).await;
+    // The WARNING comes before the CommandComplete and is delivered; the rule
+    // swallows from the COMMIT tag on, although nothing was committed.
+    let got = client.read_to_cut().await;
+    let mut decoder = pg_faults::BackendDecoder::new();
+    decoder.push(&got);
+    let notice = decoder.next_frame().unwrap().expect("the warning arrives");
+    assert_eq!(notice.kind(), BackendKind::NoticeResponse);
+    assert_eq!(field(&notice, b'C').as_deref(), Some("25P01"));
+    assert!(decoder.next_frame().unwrap().is_none());
+    let stats = proxy.await.unwrap().expect("a cut is not an error");
+    assert!(stats.cut);
+    // The CommandComplete and the ReadyForQuery.
+    assert_eq!(stats.swallowed_frames, 2);
+}
+
+#[tokio::test]
+async fn an_autocommit_statement_has_no_commit_tag() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    let table = TestTable::create(&t, "autocommit", &mut witness).await;
+
+    // Outside BEGIN the server commits the INSERT by itself and answers with
+    // the statement's own tag, so the rule for the COMMIT tag never fires.
+    let (mut client, proxy) = connected_with(&t, vec![Rule::drop_commit_reply()]).await;
+    let mut watcher = CommitWatcher::new();
+    let insert = run(&mut client, &format!("INSERT INTO {table} VALUES (1)")).await;
+    assert_eq!(insert[0].command_tag(), Some("INSERT 0 1"));
+    assert!(insert.iter().all(|m| watcher.observe(m).is_none()));
+    assert_eq!(last_status(&insert), Some(TransactionStatus::Idle));
+    client.send(&terminate()).await;
+    let stats = proxy.await.unwrap().expect("clean end");
+    assert_eq!((stats.faults, stats.cut), (0, false));
+    assert_eq!(
+        insert_one(&mut witness, &table).await.as_deref(),
+        Some("23505"),
+        "the autocommitted row is there"
+    );
+
+    // The way to lose the reply of an autocommit statement is its own tag.
+    let rule = Rule::new(Matcher::command_complete("INSERT 0 1"), Action::DropReply).unwrap();
+    let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+    client
+        .send(&query(&format!("INSERT INTO {table} VALUES (2)")))
+        .await;
+    assert!(client.read_to_cut().await.is_empty());
+    assert!(proxy.await.unwrap().unwrap().cut);
+    assert_eq!(
+        sqlstate(&run(&mut witness, &format!("INSERT INTO {table} VALUES (2)")).await).as_deref(),
+        Some("23505"),
+        "the server committed the row whose reply was dropped"
+    );
+}
+
+#[tokio::test]
 async fn commit_reply_in_the_extended_protocol() {
     let t = target_or_skip!();
     let (mut client, proxy) = connected(&t).await;
@@ -207,23 +298,29 @@ async fn commit_reply_in_the_extended_protocol() {
     proxy.await.unwrap().expect("clean end");
 }
 
-/// The SQLSTATE of an `ErrorResponse`, if the reply holds one.
-fn sqlstate(frames: &[pg_faults::BackendMessage]) -> Option<String> {
-    let error = frames
-        .iter()
-        .find(|m| m.kind() == BackendKind::ErrorResponse)?;
-    let mut body = error.body();
-    while let Some((&field, rest)) = body.split_first() {
-        if field == 0 {
+/// One field (`b'C'` for the SQLSTATE, `b'S'` for the severity) of an
+/// `ErrorResponse` or `NoticeResponse` body.
+fn field(message: &pg_faults::BackendMessage, wanted: u8) -> Option<String> {
+    let mut body = message.body();
+    while let Some((&code, rest)) = body.split_first() {
+        if code == 0 {
             break;
         }
         let end = rest.iter().position(|b| *b == 0)?;
-        if field == b'C' {
+        if code == wanted {
             return Some(String::from_utf8_lossy(&rest[..end]).into_owned());
         }
         body = &rest[end + 1..];
     }
     None
+}
+
+/// The SQLSTATE of an `ErrorResponse`, if the reply holds one.
+fn sqlstate(frames: &[pg_faults::BackendMessage]) -> Option<String> {
+    let error = frames
+        .iter()
+        .find(|m| m.kind() == BackendKind::ErrorResponse)?;
+    field(error, b'C')
 }
 
 /// Prefix of every table these tests create. Used to find leftovers.

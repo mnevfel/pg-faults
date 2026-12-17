@@ -139,10 +139,19 @@ impl Matcher {
         )
     }
 
-    /// The server's `CommandComplete` with tag `COMMIT`: the server committed.
+    /// The server's `CommandComplete` with tag `COMMIT`: the answer to an
+    /// explicit COMMIT (or `END`) statement.
     ///
-    /// A COMMIT in an aborted transaction is answered with `ROLLBACK` and does
-    /// not match; neither does `COMMIT PREPARED`.
+    /// Only an explicit `BEGIN` ... `COMMIT` is matched. A statement that
+    /// commits by itself outside a transaction block (autocommit) is answered
+    /// with its own tag, such as `INSERT 0 1`, and never matches; for that use
+    /// [`command_complete`](Self::command_complete) with that tag.
+    ///
+    /// The server also sends the `COMMIT` tag for a COMMIT with no open
+    /// transaction (after a `WARNING`), so a match means that the server
+    /// answered a COMMIT, and committed something only if a transaction was
+    /// open. A COMMIT in an aborted transaction is answered with `ROLLBACK`
+    /// and does not match; neither does `COMMIT PREPARED`.
     pub fn commit_complete() -> Self {
         Self::command_complete("COMMIT")
     }
@@ -255,8 +264,8 @@ pub enum Action {
     /// connection to both sides.
     ///
     /// On the `CommandComplete` of a COMMIT this is the lost-reply case: the
-    /// server committed, the client sees a dead connection. Only rules on
-    /// server messages can use it.
+    /// server committed (if a transaction was open), the client sees a dead
+    /// connection. Only rules on server messages can use it.
     DropReply,
 }
 
@@ -346,9 +355,15 @@ impl Rule {
         })
     }
 
-    /// Drops the server's reply to every COMMIT that commits, then cuts the
-    /// connection. The transaction is committed on the server; the client
-    /// sees a dead connection and cannot know it.
+    /// Drops the server's reply to every explicit COMMIT, then cuts the
+    /// connection. With a transaction open it is committed on the server; the
+    /// client sees a dead connection and cannot know it.
+    ///
+    /// Only an explicit `BEGIN` ... `COMMIT` is matched, not a statement that
+    /// commits by itself (autocommit): for `INSERT` outside a transaction
+    /// block use `Matcher::command_complete("INSERT 0 1")`. A COMMIT with no
+    /// open transaction is matched too, because the server answers it with the
+    /// COMMIT tag; its `WARNING` is delivered, the rest of the reply is not.
     pub fn drop_commit_reply() -> Self {
         Self::new(Matcher::commit_complete(), Action::DropReply)
             .expect("DropReply on a server message is valid")

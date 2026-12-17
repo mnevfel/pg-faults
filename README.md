@@ -2,7 +2,9 @@
 
 A fault-injection proxy for PostgreSQL tests. It sits between a client and the server, parses the wire protocol, and applies faults by message type, for example by dropping the server's reply to a COMMIT.
 
-Status: version 0.1.0 is on [crates.io](https://crates.io/crates/pg-faults), with the API documented on [docs.rs](https://docs.rs/pg-faults). The API can still change before 1.0.
+[![crates.io](https://img.shields.io/crates/v/pg-faults.svg)](https://crates.io/crates/pg-faults) [![docs.rs](https://img.shields.io/docsrs/pg-faults)](https://docs.rs/pg-faults) [![CI](https://github.com/mnevfel/pg-faults/actions/workflows/ci.yml/badge.svg)](https://github.com/mnevfel/pg-faults/actions/workflows/ci.yml)
+
+The API is documented on [docs.rs](https://docs.rs/pg-faults) and can still change before 1.0.
 
 As a library, for a Rust test suite: `cargo add pg-faults --dev`. As a command: `cargo install pg-faults`.
 
@@ -142,8 +144,8 @@ async fn main() -> std::io::Result<()> {
 | --- | --- |
 | `Matcher::frontend(kind)`, `Matcher::backend(kind)` | messages of one kind from the client, or from the server |
 | `Matcher::any(direction)` | every regular message in one direction |
-| `Matcher::commit_complete()` | the server's `CommandComplete` with tag `COMMIT`: the server committed |
-| `Matcher::command_complete(tag)` | a `CommandComplete` with exactly this tag |
+| `Matcher::commit_complete()` | the server's `CommandComplete` with tag `COMMIT`: the answer to an explicit `COMMIT`. With a transaction open the server committed; with none open it sends a `WARNING`, commits nothing and still sends the tag. An autocommit statement outside `BEGIN` does not match |
+| `Matcher::command_complete(tag)` | a `CommandComplete` with exactly this tag, for example `INSERT 0 1` for an autocommit `INSERT` |
 | `Matcher::commit_request()` | a `Query` or `Parse` whose text is a bare COMMIT, before the server has seen it |
 
 Narrow a matcher with `.nth(n)` (only the n-th selected message of a connection, from 1) or `.from(n)` (the n-th and every later one).
@@ -157,11 +159,11 @@ Narrow a matcher with `.nth(n)` (only the n-th selected message of a connection,
 
 `Rule::drop_commit_reply()` and `Rule::cut_after(direction, n)` are shortcuts. `.with_probability(p)` makes a rule apply to a selected message only with probability `p`, drawn from the seed. `.on_connection(n)` limits a rule to the n-th connection the proxy accepted, so the connection a client opens after the fault is left alone. `.named(..)` puts a name into the fault events.
 
-Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Proxy::events`) as `Event::Connected`, `Event::Fault` and, from `Proxy::run`, `Event::Closed` with the outcome of the connection, so a connection that fails is no longer silent. `Proxy::seed()` returns the seed in use, taken from the clock when none was set; log it to repeat a run.
+Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Proxy::events`) as `Event::Connected`, `Event::Fault` and, from `Proxy::run`, `Event::Closed` with the outcome of the connection, so a connection that fails is reported. `Proxy::seed()` returns the seed in use, taken from the clock when none was set; log it to repeat a run.
 
 ## Command line
 
-The `pg-faults` binary is the same proxy with rules given as text. It adds no dependencies to the library.
+The `pg-faults` binary is the same proxy with rules given as text. It parses its arguments by hand, so the crate depends on `bytes` and `tokio` only.
 
 ```sh
 pg-faults --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432 \
@@ -203,7 +205,7 @@ A target is `frontend` or `backend` (every message in that direction), `commit_c
 | `drop-commit-reply,conn=1` | the first connection loses the reply to its COMMIT after the server committed; later connections are untouched |
 | `cut-after:commit_complete@2` | the second COMMIT reply of a connection arrives, then the connection is cut |
 | `cut-before:commit_request` | the COMMIT never reaches the server, which rolls the transaction back |
-| `delay:query:50ms-200ms,p=0.3` | one `Query` in three waits 50 to 200 ms |
+| `delay:query:50ms-200ms,p=0.3` | about 3 in 10 `Query` messages wait 50 to 200 ms |
 
 `pg-faults --help` has the full grammar. In code the same text is `"cut-after:commit_complete@2".parse::<Rule>()`; see the `spec` module for the grammar and `SpecError` for what can go wrong.
 
@@ -238,6 +240,8 @@ In every case the first attempt fails with `sqlx::Error::Io` and the test reads 
 - Plain TCP only. `SSLRequest` and `GSSENCRequest` are answered with `N`, so a client that requires TLS (`sslmode=require` or stricter) cannot connect through the proxy. Use `sslmode=disable` or `prefer`. This holds for the command line as well.
 - Protocol 3 only. A startup message for another major version ends the connection with an error.
 - The default length limit for a frame is 16 MiB (PostgreSQL allows 1 GiB). A larger frame ends the connection; raise the limit with `with_max_frame_len`.
+- Only an explicit `BEGIN` ... `COMMIT` is matched by `Matcher::commit_complete()` and `Rule::drop_commit_reply()`. A statement that commits by itself outside a transaction block (autocommit) is answered with its own tag, so it never matches: to lose the reply of an autocommit `INSERT`, use `Matcher::command_complete("INSERT 0 1")` (spec: `command_complete=INSERT 0 1`).
+- The server answers a `COMMIT` with no open transaction with a `WARNING` (SQLSTATE 25P01) and the same `COMMIT` tag, and commits nothing. `commit_complete` and `CommitWatcher` match that reply too: a match shows that the server answered a COMMIT, not that something was committed. The `WARNING` comes before the `CommandComplete`, so a drop rule delivers it and swallows the rest. The client-side `commit_request` matches the statement before the server has answered, with or without an open transaction.
 - COMMIT recognition on the client side reads SQL text. It does not see a COMMIT inside a multi-statement string, behind SQL comments, or `COMMIT PREPARED`. The server-side `CommitWatcher` has no such blind spot but sees a COMMIT only after the server has answered.
 - Authentication is passed through untouched. The tests use a server that trusts the user (no password).
 - A delay holds the whole connection. Both directions are served by one task, so while the proxy waits to forward a message nothing moves the other way either: replies already waiting at the proxy are held up as well. It models a stalled link, not a slow one-way path. Delays need a tokio runtime with the time driver enabled (`#[tokio::main]` has it; a hand-built runtime needs `enable_time` or `enable_all`).

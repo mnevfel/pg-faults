@@ -37,7 +37,7 @@
 //! | Target | Selects |
 //! | --- | --- |
 //! | `frontend`, `backend` | every regular message from the client, or from the server |
-//! | `commit_complete` | the server's `CommandComplete` with tag `COMMIT` |
+//! | `commit_complete` | the server's `CommandComplete` with tag `COMMIT`: an explicit BEGIN ... COMMIT, not an autocommit statement (use `command_complete=INSERT 0 1`) |
 //! | `commit_request` | a client `Query` or `Parse` that is a bare COMMIT |
 //! | `command_complete=TAG` | a `CommandComplete` with exactly this tag, for example `command_complete=INSERT 0 1` |
 //! | a message kind | `query`, `parse`, `bind`, `execute`, `sync`, `terminate` from the client; `command_complete`, `ready_for_query`, `error_response`, `data_row` and the other protocol names in snake case from the server |
