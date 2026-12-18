@@ -2,7 +2,7 @@
 
 Versions follow semantic versioning. Dates are ISO dates.
 
-## [0.1.1] - Unreleased
+## [0.1.1] - 2026-12-18
 
 ### Fixed
 
