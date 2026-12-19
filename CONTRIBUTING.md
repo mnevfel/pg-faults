@@ -15,4 +15,6 @@ Pull requests:
 
 The tests in `tests/postgres.rs` and `tests/sqlx_retry.rs` run against a real server when `PG_FAULTS_TEST_URL` is set, for example `postgres://postgres@127.0.0.1:5432/postgres` (a user that needs no password).
 
+Releases are published to crates.io from a `v<version>` tag by the Publish workflow, through crates.io trusted publishing, so no registry token is stored in the repository.
+
 Contributions are released under the repository's MIT license.
