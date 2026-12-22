@@ -504,6 +504,75 @@ async fn a_commit_cut_before_it_is_sent_is_rolled_back() {
     assert_eq!(insert_one(&mut witness, &table).await, None);
 }
 
+/// The ids in the table, in order, read on the witness connection as one
+/// comma-separated string (empty for an empty table).
+async fn ids(witness: &mut Client, table: &TestTable) -> String {
+    let frames = run(
+        witness,
+        &format!("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM {table}"),
+    )
+    .await;
+    let row = frames
+        .iter()
+        .find(|m| m.kind() == BackendKind::DataRow)
+        .expect("the aggregate returns one row");
+    // Field count (2 bytes), length (4 bytes), then the text.
+    String::from_utf8(row.body()[6..].to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn a_cut_before_a_matched_insert_leaves_no_row() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    let table = TestTable::create(&t, "sql_cut", &mut witness).await;
+
+    // The second INSERT into the table is cut before the server sees it. The
+    // text is matched without regard to case, and the SELECT is not counted.
+    let rule = Rule::new(
+        Matcher::sql_contains(format!("insert into {table}")).nth(2),
+        Action::CutBefore,
+    )
+    .unwrap();
+    let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+    run(&mut client, &format!("INSERT INTO {table} VALUES (1)")).await;
+    run(&mut client, &format!("SELECT id FROM {table}")).await;
+    client
+        .send(&query(&format!("Insert Into {table} VALUES (2)")))
+        .await;
+    assert!(client.read_to_cut().await.is_empty());
+    let stats = proxy.await.unwrap().expect("a cut is not an error");
+    assert!(stats.cut);
+    assert_eq!(stats.faults, 1);
+
+    // Autocommit: the first row is committed, the second never existed.
+    assert_eq!(ids(&mut witness, &table).await, "1");
+}
+
+#[tokio::test]
+async fn a_cut_before_a_matched_parse_leaves_no_row() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    let table = TestTable::create(&t, "sql_cut_ext", &mut witness).await;
+
+    let rule = Rule::new(
+        Matcher::sql_contains(format!("insert into {table}")),
+        Action::CutBefore,
+    )
+    .unwrap();
+    let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&parse(&format!("INSERT INTO {table} VALUES (1)")));
+    batch.extend_from_slice(&bind());
+    batch.extend_from_slice(&execute());
+    batch.extend_from_slice(&sync());
+    client.send(&batch).await;
+    // Not even ParseComplete: the Parse never reached the server.
+    assert!(client.read_to_cut().await.is_empty());
+    assert!(proxy.await.unwrap().unwrap().cut);
+
+    assert_eq!(ids(&mut witness, &table).await, "");
+}
+
 #[tokio::test]
 async fn a_delayed_query_still_completes_and_takes_the_time() {
     let t = target_or_skip!();

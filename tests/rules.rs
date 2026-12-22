@@ -176,6 +176,114 @@ async fn a_commit_cut_before_it_is_sent_never_reaches_the_server() {
 }
 
 #[tokio::test]
+async fn a_cut_before_matched_sql_never_reaches_the_server() {
+    let (upstream, log, server) = scripted_server().await;
+    let rule = Rule::new(
+        Matcher::sql_contains("insert into orders").nth(2),
+        Action::CutBefore,
+    )
+    .unwrap();
+    let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+    let mut client = logged_in(addr).await;
+
+    // The first match and the statements that do not match go through.
+    client.send(&query("INSERT INTO orders VALUES (1)")).await;
+    client.read_until_ready().await;
+    client.send(&query("SELECT * FROM orders")).await;
+    client.read_until_ready().await;
+    client.send(&query("INSERT INTO ORDERS VALUES (2)")).await;
+    assert!(client.read_to_cut().await.is_empty());
+
+    let stats = joined(proxy).await.unwrap();
+    assert!(stats.cut);
+    joined(server).await;
+    assert_eq!(
+        labels(&log),
+        [
+            "startup",
+            "Query:INSERT INTO orders VALUES (1)",
+            "Query:SELECT * FROM orders",
+            "eof"
+        ]
+    );
+    let seen = faults(drain(&mut events));
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].fault, FaultKind::CutBefore);
+    assert_eq!(seen[0].occurrence, 2);
+    assert_eq!(seen[0].message, MessageKind::Frontend(FrontendKind::Query));
+}
+
+#[tokio::test]
+async fn sql_text_is_matched_at_parse_and_not_at_bind_or_execute() {
+    let (upstream, log, server) = scripted_server().await;
+    // The Parse of the INSERT is the only message this rule can count.
+    let rule = Rule::new(
+        Matcher::sql_contains("insert into orders").nth(2),
+        Action::CutBefore,
+    )
+    .unwrap();
+    let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+    let mut client = logged_in(addr).await;
+
+    // One Parse, then Bind and Execute twice over the same statement: the
+    // text is seen once, so the second match never comes.
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&parse("INSERT INTO orders VALUES (1)"));
+    for _ in 0..2 {
+        batch.extend_from_slice(&bind());
+        batch.extend_from_slice(&execute());
+    }
+    batch.extend_from_slice(&sync());
+    client.send(&batch).await;
+    client.read_until_ready().await;
+    client.send(&terminate()).await;
+
+    let stats = joined(proxy).await.unwrap();
+    assert!(!stats.cut);
+    joined(server).await;
+    assert_eq!(
+        labels(&log),
+        [
+            "startup",
+            "Parse:INSERT INTO orders VALUES (1)",
+            "Bind",
+            "Execute",
+            "Bind",
+            "Execute",
+            "Sync",
+            "Terminate"
+        ]
+    );
+    assert!(faults(drain(&mut events)).is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_before_a_matched_parse_stops_the_whole_batch() {
+    let (upstream, log, server) = scripted_server().await;
+    let rule = Rule::new(
+        Matcher::sql_contains("insert into orders"),
+        Action::CutBefore,
+    )
+    .unwrap();
+    let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+    let mut client = logged_in(addr).await;
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&parse("INSERT INTO orders VALUES (1)"));
+    batch.extend_from_slice(&bind());
+    batch.extend_from_slice(&execute());
+    batch.extend_from_slice(&sync());
+    client.send(&batch).await;
+    assert!(client.read_to_cut().await.is_empty());
+
+    assert!(joined(proxy).await.unwrap().cut);
+    joined(server).await;
+    assert_eq!(labels(&log), ["startup", "eof"]);
+    let seen = faults(drain(&mut events));
+    assert_eq!(seen[0].message, MessageKind::Frontend(FrontendKind::Parse));
+}
+
+#[tokio::test]
 async fn cut_after_n_client_messages_delivers_the_nth_and_no_reply() {
     let (upstream, log, server) = scripted_server().await;
     let (addr, mut events, proxy) = proxy_with(upstream, |p| {

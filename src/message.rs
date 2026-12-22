@@ -144,6 +144,16 @@ impl Message<FrontendKind> {
         let sql = std::str::from_utf8(&rest[..sql_end]).ok()?;
         Some((name, sql))
     }
+
+    /// The SQL text a `Query` or a `Parse` carries; `None` for every other
+    /// kind and for a message whose text cannot be read.
+    pub(crate) fn statement_sql(&self) -> Option<&str> {
+        match self.kind() {
+            FrontendKind::Query => self.query_sql(),
+            FrontendKind::Parse => self.parse_sql().map(|(_, sql)| sql),
+            _ => None,
+        }
+    }
 }
 
 impl Message<BackendKind> {

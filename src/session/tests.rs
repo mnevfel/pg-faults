@@ -376,6 +376,163 @@ fn commit_request_sees_query_and_parse_with_a_bare_commit() {
     assert!(fired(&s.frontend(&query(" commit ; "))));
 }
 
+fn sql_rule(text: &str) -> Rule {
+    rule(Matcher::sql_contains(text), Action::CutBefore)
+}
+
+/// A `Parse` with a statement name and a parameter type list.
+fn named_parse(name: &str, sql: &str) -> FrontendMessage {
+    let mut body = name.as_bytes().to_vec();
+    body.push(0);
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&[0, 1, 0, 0, 0, 23]); // one parameter, type int4
+    fe(b'P', &body)
+}
+
+#[test]
+fn sql_contains_sees_the_text_of_a_query_and_of_a_parse() {
+    let mut s = session(vec![sql_rule("INSERT INTO orders")]);
+    assert!(!fired(&s.frontend(&query("SELECT 1"))));
+    assert!(!fired(&s.frontend(&parse("INSERT INTO items VALUES (1)"))));
+    assert!(fired(
+        &s.frontend(&query("INSERT INTO orders (ref) VALUES ('a')"))
+    ));
+    let mut s = session(vec![sql_rule("INSERT INTO orders")]);
+    assert!(fired(&s.frontend(&parse("insert into orders values ($1)"))));
+    let mut s = session(vec![sql_rule("INSERT INTO orders")]);
+    assert!(fired(&s.frontend(&named_parse(
+        "ins",
+        "INSERT INTO orders VALUES ($1)"
+    ))));
+}
+
+#[test]
+fn sql_contains_ignores_ascii_case_and_nothing_else() {
+    let mut s = session(vec![sql_rule("Insert Into Orders")]);
+    assert!(fired(&s.frontend(&query("INSERT INTO ORDERS VALUES (1)"))));
+    assert!(fired(
+        &s.frontend(&query("  insert into orders values (1)"))
+    ));
+    // Whitespace is not normalised: two spaces are not one.
+    assert!(!fired(
+        &s.frontend(&query("INSERT  INTO orders VALUES (1)"))
+    ));
+    assert!(!fired(
+        &s.frontend(&query("INSERT\nINTO orders VALUES (1)"))
+    ));
+    // Only ASCII letters fold: the capital E acute is not the small one.
+    let mut s = session(vec![sql_rule("caf\u{e9}")]);
+    assert!(!fired(&s.frontend(&query("SELECT 'CAF\u{c9}'"))));
+    assert!(fired(&s.frontend(&query("SELECT 'CAf\u{e9}'"))));
+}
+
+#[test]
+fn sql_contains_matches_inside_comments_literals_and_other_statements() {
+    let mut s = session(vec![sql_rule("insert into orders")]);
+    assert!(fired(&s.frontend(&query("SELECT 'insert into orders'"))));
+    let mut s = session(vec![sql_rule("insert into orders")]);
+    assert!(fired(
+        &s.frontend(&query("/* insert into orders */ SELECT 1"))
+    ));
+    let mut s = session(vec![sql_rule("insert into orders")]);
+    assert!(fired(&s.frontend(&query(
+        "BEGIN; INSERT INTO orders VALUES (1); COMMIT"
+    ))));
+}
+
+#[test]
+fn sql_contains_does_not_see_the_statement_name_or_the_rest_of_the_extended_protocol() {
+    let mut s = session(vec![sql_rule("orders")]);
+    // The name of a prepared statement is not SQL text.
+    assert!(!fired(&s.frontend(&named_parse("orders", "SELECT 1"))));
+    // Bind and Execute name the statement; they carry no SQL text.
+    assert!(!fired(&s.frontend(&fe(b'B', b"\0orders\0\0\0\0\0\0\0\0"))));
+    assert!(!fired(&s.frontend(&fe(b'E', b"orders\0\0\0\0\0"))));
+    assert!(!fired(&s.frontend(&fe(b'D', b"Sorders\0"))));
+    assert!(!fired(&s.frontend(&fe(b'C', b"Sorders\0"))));
+    assert!(!fired(&s.frontend(&sync())));
+    assert!(fired(
+        &s.frontend(&named_parse("p", "SELECT * FROM orders"))
+    ));
+}
+
+#[test]
+fn sql_contains_is_for_client_messages_only() {
+    let mut s = session(vec![sql_rule("SELECT")]);
+    assert!(!fired(&s.backend(&tag("SELECT 1"))));
+    assert!(!fired(&s.backend(&be(b'D', b"SELECT"))));
+    assert!(!fired(&s.backend(&be(b'E', b"SSELECT\0\0"))));
+}
+
+#[test]
+fn a_query_or_parse_that_is_not_readable_text_is_never_matched() {
+    let mut s = session(vec![sql_rule("a")]);
+    // No terminating NUL, an invalid byte, two strings: none is a statement.
+    assert!(!fired(&s.frontend(&fe(b'Q', b"a"))));
+    assert!(!fired(&s.frontend(&fe(b'Q', b"a\xff\0"))));
+    assert!(!fired(&s.frontend(&fe(b'Q', b"a\0a\0"))));
+    assert!(!fired(&s.frontend(&fe(b'P', b"a"))));
+    assert!(!fired(&s.frontend(&fe(b'P', b"\0a"))));
+    assert!(!fired(&s.frontend(&fe(b'P', b"\0a\xff\0\0\0"))));
+}
+
+#[test]
+fn sql_contains_counts_only_the_messages_it_selects() {
+    let mut s = session(vec![rule(
+        Matcher::sql_contains("insert into orders").nth(2),
+        Action::CutBefore,
+    )]);
+    assert!(!fired(&s.frontend(&query("INSERT INTO ORDERS VALUES (1)"))));
+    assert!(!fired(&s.frontend(&query("SELECT 1"))));
+    assert!(!fired(&s.frontend(&sync())));
+    assert!(fired(&s.frontend(&parse("INSERT INTO orders VALUES ($1)"))));
+    assert!(!fired(&s.frontend(&query("INSERT INTO ORDERS VALUES (3)"))));
+
+    let mut s = session(vec![rule(
+        Matcher::sql_contains("insert into orders").from(2),
+        Action::CutBefore,
+    )]);
+    assert!(!fired(&s.frontend(&query("INSERT INTO orders VALUES (1)"))));
+    assert!(fired(&s.frontend(&query("INSERT INTO orders VALUES (2)"))));
+    assert!(fired(&s.frontend(&query("INSERT INTO orders VALUES (3)"))));
+}
+
+#[test]
+fn counts_are_per_connection_and_per_rule() {
+    let rules = vec![
+        rule(Matcher::sql_contains("orders").nth(1), Action::CutBefore),
+        rule(Matcher::sql_contains("orders").nth(2), Action::CutAfter),
+    ];
+    let mut s = session_seeded(rules.clone(), 1, 1);
+    let first = s.frontend(&query("SELECT * FROM orders"));
+    assert!(first.cut && first.fault.is_some());
+    // The first rule acted; the second one still counted that message.
+    let second = s.frontend(&query("SELECT * FROM orders"));
+    assert!(fired(&second) && second.forward && second.cut);
+    // A new connection starts from 0 again.
+    let mut other = session_seeded(rules, 1, 2);
+    assert!(other.frontend(&query("SELECT * FROM orders")).cut);
+}
+
+#[test]
+fn a_reply_drop_cannot_start_at_a_sql_match() {
+    assert_eq!(
+        Rule::new(Matcher::sql_contains("orders"), Action::DropReply),
+        Err(RuleError::DropReplyNeedsServerMessage)
+    );
+    assert_eq!(
+        Matcher::sql_contains("orders").direction(),
+        Direction::Frontend
+    );
+}
+
+#[test]
+#[should_panic(expected = "must not be empty")]
+fn an_empty_sql_text_is_refused() {
+    let _ = Matcher::sql_contains("");
+}
+
 #[test]
 fn command_complete_matches_the_whole_tag() {
     let mut s = session(vec![rule(

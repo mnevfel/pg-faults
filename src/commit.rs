@@ -21,7 +21,7 @@
 //! act before the COMMIT reaches the server.
 
 use crate::frame::{BackendMessage, FrontendMessage};
-use crate::message::{BackendKind, FrontendKind};
+use crate::message::BackendKind;
 
 /// True if `sql` is exactly one COMMIT statement.
 ///
@@ -53,13 +53,7 @@ pub fn is_commit_statement(sql: &str) -> bool {
 /// True if a client message is a simple `Query` or a `Parse` whose text is a
 /// bare COMMIT (see [`is_commit_statement`] for what that means).
 pub fn is_commit_request(message: &FrontendMessage) -> bool {
-    match message.kind() {
-        FrontendKind::Query => message.query_sql().is_some_and(is_commit_statement),
-        FrontendKind::Parse => message
-            .parse_sql()
-            .is_some_and(|(_, sql)| is_commit_statement(sql)),
-        _ => false,
-    }
+    message.statement_sql().is_some_and(is_commit_statement)
 }
 
 /// True for the command tag the server sends in answer to a COMMIT statement.

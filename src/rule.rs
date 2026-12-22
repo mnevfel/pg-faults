@@ -1,8 +1,8 @@
 //! Rules: which messages a fault applies to, and what the fault is.
 //!
 //! A [`Rule`] is a [`Matcher`] plus an [`Action`]. The matcher says which
-//! message (by kind, by direction, by occurrence); the action says what the
-//! proxy does to it. Rules apply to regular messages only: the startup-phase
+//! message (by kind, by direction, by SQL text, by occurrence); the action
+//! says what the proxy does to it. Rules apply to regular messages only: the startup-phase
 //! frames (`StartupMessage`, `SSLRequest`, `GSSENCRequest`, `CancelRequest`)
 //! have no message kind and are never matched or counted.
 //!
@@ -74,9 +74,23 @@ enum Filter {
     CommandTag(String),
     /// A `Query` or `Parse` whose text is a bare COMMIT.
     CommitRequest,
+    /// A `Query` or `Parse` whose text contains this text, ASCII case aside.
+    SqlContains(String),
 }
 
-/// Selects messages: by kind, by direction and by occurrence.
+/// Whether `haystack` holds `needle`, treating A-Z and a-z as equal. Every
+/// other byte must match exactly, so text outside ASCII is compared as it is.
+/// Both are UTF-8, which cannot start a character in the middle of another, so
+/// a byte match is a match of whole characters.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Selects messages: by kind, by direction, by SQL text and by occurrence.
 ///
 /// Build one with a constructor, then narrow it with [`nth`](Self::nth) or
 /// [`from`](Self::from):
@@ -165,6 +179,55 @@ impl Matcher {
         Self::new(Direction::Frontend, None, Filter::CommitRequest)
     }
 
+    /// A `Query` or `Parse` from the client whose SQL text contains `text`, for
+    /// example `Matcher::sql_contains("INSERT INTO orders")`.
+    ///
+    /// * The comparison ignores ASCII case (`insert into ORDERS` matches) and
+    ///   nothing else: whitespace is not normalised, so `INSERT  INTO` with two
+    ///   spaces does not match `INSERT INTO`, and letters outside ASCII must
+    ///   agree in case. Quoted identifiers are case sensitive in PostgreSQL but
+    ///   not here, so a match can be wider than the statement you mean.
+    /// * It is plain text. The matcher does not parse SQL: it also matches
+    ///   inside a string literal or a comment, and a multi-statement `Query`
+    ///   matches if any of its statements contains the text.
+    /// * In the extended protocol only the `Parse` carries the text (the name of
+    ///   the prepared statement is not searched). `Bind` and `Execute` name a
+    ///   statement and are not matched: a statement parsed once and executed
+    ///   many times is matched once, at its `Parse`. A client that caches
+    ///   prepared statements, such as sqlx, sends no `Parse` for a statement it
+    ///   already prepared on that connection, so its later executions are not
+    ///   seen.
+    /// * A `Query` or `Parse` whose text is not valid UTF-8, or whose body is
+    ///   malformed, is not matched.
+    /// * Counting works as for the other matchers: [`nth`](Self::nth) and
+    ///   [`from`](Self::from) count the messages this matcher selects, per
+    ///   connection.
+    ///
+    /// The match is on the client's message, so the rule fires before the
+    /// server has seen the statement: with [`Action::CutBefore`] it never does.
+    ///
+    /// ```
+    /// use pg_faults::{Action, Matcher, Rule};
+    ///
+    /// // The second INSERT into orders of a connection never reaches the server.
+    /// let rule = Rule::new(
+    ///     Matcher::sql_contains("insert into orders").nth(2),
+    ///     Action::CutBefore,
+    /// )
+    /// .unwrap();
+    /// # let _ = rule;
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `text` is empty, which would select every `Query` and `Parse`; use
+    /// [`Matcher::frontend`] for that.
+    pub fn sql_contains(text: impl Into<String>) -> Self {
+        let text = text.into();
+        assert!(!text.is_empty(), "the SQL text must not be empty");
+        Self::new(Direction::Frontend, None, Filter::SqlContains(text))
+    }
+
     /// Only the n-th selected message of a connection, counted from 1.
     ///
     /// # Panics
@@ -210,6 +273,9 @@ impl Matcher {
         match &self.filter {
             Filter::None => true,
             Filter::CommitRequest => is_commit_request(message),
+            Filter::SqlContains(text) => message
+                .statement_sql()
+                .is_some_and(|sql| contains_ignore_ascii_case(sql, text)),
             Filter::CommandTag(_) => false,
         }
     }
@@ -227,7 +293,7 @@ impl Matcher {
         match &self.filter {
             Filter::None => true,
             Filter::CommandTag(tag) => message.command_tag() == Some(tag.as_str()),
-            Filter::CommitRequest => false,
+            Filter::CommitRequest | Filter::SqlContains(_) => false,
         }
     }
 }
