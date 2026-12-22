@@ -415,3 +415,141 @@ fn every_error_says_what_was_wrong() {
     assert!(err("cut-after:nope").to_string().contains("`nope`"));
     assert!(err("explode:query").to_string().contains("`explode`"));
 }
+
+#[test]
+fn sql_contains_takes_the_text_after_the_equals_sign() {
+    assert_eq!(
+        ok("cut-before:sql_contains=INSERT INTO orders"),
+        rule(
+            Matcher::sql_contains("INSERT INTO orders"),
+            Action::CutBefore
+        )
+    );
+    assert_eq!(
+        ok("cut-after:sql_contains=insert into orders@2"),
+        rule(
+            Matcher::sql_contains("insert into orders").nth(2),
+            Action::CutAfter
+        )
+    );
+    assert_eq!(
+        ok("cut-before:sql_contains=orders@3+,p=0.5,name=late orders,conn=1"),
+        rule(Matcher::sql_contains("orders").from(3), Action::CutBefore)
+            .with_probability(0.5)
+            .named("late orders")
+            .on_connection(1)
+    );
+    // Spaces are kept, dashes are not turned into underscores, `=` and `:`
+    // belong to the text.
+    assert_eq!(
+        ok("cut-before:sql_contains= a-b = c::int ").matcher(),
+        &Matcher::sql_contains(" a-b = c::int ")
+    );
+}
+
+#[test]
+fn sql_contains_with_a_delay_keeps_the_duration_apart() {
+    assert_eq!(
+        ok("delay:sql_contains=x::int:50ms-200ms"),
+        rule(
+            Matcher::sql_contains("x::int"),
+            Action::delay_between(Duration::from_millis(50), Duration::from_millis(200))
+        )
+    );
+    assert_eq!(
+        ok("delay:sql_contains=orders@2:1s,p=0.5"),
+        rule(
+            Matcher::sql_contains("orders").nth(2),
+            Action::delay(Duration::from_secs(1))
+        )
+        .with_probability(0.5)
+    );
+}
+
+#[test]
+fn a_comma_an_at_sign_and_a_backslash_in_sql_text_are_escaped() {
+    assert_eq!(
+        ok(r"cut-before:sql_contains=INSERT INTO orders (a\, b)").matcher(),
+        &Matcher::sql_contains("INSERT INTO orders (a, b)")
+    );
+    assert_eq!(
+        ok(r"cut-before:sql_contains=a \@> b@2").matcher(),
+        &Matcher::sql_contains("a @> b").nth(2)
+    );
+    assert_eq!(
+        ok(r"cut-before:sql_contains=E'\\'").matcher(),
+        &Matcher::sql_contains(r"E'\'")
+    );
+    // An escaped backslash does not escape the comma after it.
+    assert_eq!(
+        ok(r"cut-before:sql_contains=x\\,p=0.5"),
+        rule(Matcher::sql_contains(r"x\"), Action::CutBefore).with_probability(0.5)
+    );
+    // Options are not text: their commas are not escaped.
+    let escaped = ok(r"cut-before:sql_contains=a\,b,name=n");
+    assert_eq!(escaped.matcher(), &Matcher::sql_contains("a,b"));
+    assert_eq!(escaped.name(), Some("n"));
+}
+
+#[test]
+fn a_bad_escape_in_sql_text_is_refused() {
+    for spec in [
+        r"cut-before:sql_contains=a\nb",
+        r"cut-before:sql_contains=a\",
+        r"cut-before:sql_contains=a\'b",
+    ] {
+        assert!(
+            matches!(err(spec), SpecError::BadEscape(_)),
+            "{spec}: {:?}",
+            err(spec)
+        );
+    }
+    // A well formed escape at the very end is fine.
+    assert_eq!(
+        ok(r"cut-before:sql_contains=a\@").matcher(),
+        &Matcher::sql_contains("a@")
+    );
+}
+
+#[test]
+fn sql_contains_needs_text_and_a_good_occurrence() {
+    assert_eq!(
+        err("cut-before:sql_contains="),
+        SpecError::UnknownTarget("sql_contains=".into())
+    );
+    assert_eq!(
+        err("cut-before:sql_contains=@2"),
+        SpecError::UnknownTarget("sql_contains=@2".into())
+    );
+    assert_eq!(
+        err("cut-before:sql_contains=orders@0"),
+        SpecError::BadOccurrence("0".into())
+    );
+    assert_eq!(
+        err("cut-before:sql_contains=a@b@2"),
+        SpecError::BadOccurrence("b@2".into())
+    );
+    // Without the `=` it is not a target at all.
+    assert_eq!(
+        err("cut-before:sql_contains"),
+        SpecError::UnknownTarget("sql_contains".into())
+    );
+}
+
+#[test]
+fn a_reply_drop_on_sql_text_is_refused_by_the_rule() {
+    assert_eq!(
+        err("drop-reply:sql_contains=orders"),
+        SpecError::Rule(RuleError::DropReplyNeedsServerMessage)
+    );
+}
+
+#[test]
+fn a_backslash_outside_sql_text_means_what_it_did_before() {
+    // Only a head with `sql_contains=` reads escapes; elsewhere a backslash is
+    // an ordinary character and the comma still ends the part.
+    let rule = ok(r"cut-after:command_complete=x\,p=0.5");
+    assert_eq!(rule.matcher(), &Matcher::command_complete(r"x\"));
+    assert_eq!(rule.probability(), 0.5);
+    assert_eq!(ok(r"drop-commit-reply,name=a\,p=0.5").name(), Some(r"a\"));
+}

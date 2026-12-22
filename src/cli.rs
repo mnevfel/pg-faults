@@ -71,12 +71,19 @@ Rule specs:
                            needs command_complete=<tag>, e.g. 'INSERT 0 1'
     commit_request         a client Query or Parse that is a bare COMMIT
     command_complete=<tag> a CommandComplete with exactly this tag
+    sql_contains=<text>    a client Query or Parse whose SQL contains <text>,
+                           ignoring ASCII case; plain text, no SQL parsing. Only
+                           Parse carries SQL in the extended protocol: Bind and
+                           Execute of a prepared statement are not matched
     <kind>                 a message kind: query, parse, bind, execute, sync,
                            ready_for_query, error_response, data_row, ...
                            (copy_data and copy_done exist both ways: write
                            frontend.copy_data or backend.copy_done)
     A target may end in @N (the N-th such message of a connection, from 1) or
     @N+ (the N-th and every later one). Counts are per connection.
+    In sql_contains text write \\, for a comma (it separates options), \\@ for
+    an at sign and \\\\ for a backslash; spaces are kept. In a shell, quote the
+    whole spec.
 
   Options, after commas
     p=<0 to 1>             apply to a selected message with this probability
@@ -89,6 +96,7 @@ Rule specs:
     cut-after:commit_complete@2
     delay:query:50ms-200ms,p=0.3,name=slow
     cut-before:commit_request
+    cut-before:sql_contains=INSERT INTO orders@2,conn=1
 
 It is a test tool, not meant for production traffic.
 ";

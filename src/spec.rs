@@ -11,6 +11,7 @@
 //!          | "cut-after:"  target
 //!          | "delay:" target ":" duration
 //! target   = selector [ occ ]
+//! selector = ... | "sql_contains=" TEXT     see Targets; TEXT escapes \\ \, \@
 //! occ      = "@" N          the N-th selected message of a connection
 //!          | "@" N "+"      the N-th and every later one
 //! duration = time | time "-" time        a fixed wait, or a range
@@ -20,7 +21,8 @@
 //!          | "conn=" N      only on the N-th connection the proxy accepts
 //! ```
 //!
-//! N counts from 1. Every part is case sensitive and no spaces are trimmed.
+//! N counts from 1. Every part is case sensitive and no spaces are trimmed;
+//! only the comparison `sql_contains=` makes against the SQL ignores ASCII case.
 //!
 //! # Actions
 //!
@@ -40,11 +42,27 @@
 //! | `commit_complete` | the server's `CommandComplete` with tag `COMMIT`: an explicit BEGIN ... COMMIT, not an autocommit statement (use `command_complete=INSERT 0 1`) |
 //! | `commit_request` | a client `Query` or `Parse` that is a bare COMMIT |
 //! | `command_complete=TAG` | a `CommandComplete` with exactly this tag, for example `command_complete=INSERT 0 1` |
+//! | `sql_contains=TEXT` | a client `Query` or `Parse` whose SQL contains TEXT, ASCII case aside, for example `sql_contains=INSERT INTO orders` (see below) |
 //! | a message kind | `query`, `parse`, `bind`, `execute`, `sync`, `terminate` from the client; `command_complete`, `ready_for_query`, `error_response`, `data_row` and the other protocol names in snake case from the server |
+//!
+//! # SQL text
+//!
+//! `sql_contains=TEXT` is [`Matcher::sql_contains`]: a plain substring test
+//! that ignores ASCII case and nothing else (no whitespace normalisation, no
+//! SQL parsing, so string literals and comments match too). In the extended
+//! protocol only `Parse` carries the text; `Bind` and `Execute` of a prepared
+//! statement are not matched. TEXT runs to the first `@` that is not escaped,
+//! or to the end of the target. It may hold spaces, `=`, `:` and `-` as they
+//! are. Three characters need a backslash because they end a part of the spec:
+//! `\,` for a comma (it separates options), `\@` for an at sign (it starts the
+//! occurrence) and `\\` for a backslash. Any other backslash is an error.
+//! TEXT cannot be empty. Escapes are read only in a head that holds
+//! `sql_contains=`; everywhere else a backslash is an ordinary character.
 //!
 //! A kind that exists in both directions (`copy_data`, `copy_done`) needs a
 //! prefix: `frontend.copy_data`, `backend.copy_done`. Dashes read as
-//! underscores. `any` is not a target because a count needs one direction.
+//! underscores, except inside the text of `sql_contains=` and `command_complete=`.
+//! `any` is not a target because a count needs one direction.
 //!
 //! # Examples
 //!
@@ -60,9 +78,15 @@
 //! // One Query in three waits 50 to 200 ms.
 //! let slow: Rule = "delay:query:50ms-200ms,p=0.33".parse().unwrap();
 //!
+//! // The second INSERT into orders never reaches the server. The comma
+//! // inside the SQL text is escaped.
+//! let sql: Rule = r"cut-before:sql_contains=insert into orders (id\, total)@2"
+//!     .parse()
+//!     .unwrap();
+//!
 //! assert_eq!(lost.name(), Some("lost reply"));
 //! assert!("cut-after:comit".parse::<Rule>().is_err());
-//! # let _ = (cut, slow);
+//! # let _ = (cut, slow, sql);
 //! ```
 
 use std::fmt;
@@ -72,6 +96,9 @@ use std::time::Duration;
 use crate::message::{BackendKind, FrontendKind};
 use crate::proxy::Direction;
 use crate::rule::{Action, Matcher, Rule, RuleError};
+
+/// The start of a target that matches SQL text.
+const SQL_CONTAINS: &str = "sql_contains=";
 
 pub(crate) const FRONTEND_KINDS: &[(&str, FrontendKind)] = &[
     ("bind", FrontendKind::Bind),
@@ -150,6 +177,9 @@ pub enum SpecError {
     AnyNeedsDirection,
     /// The text after `@` is not `N` or `N+` with N from 1.
     BadOccurrence(String),
+    /// A backslash in `sql_contains=` text that is not followed by `\`, `,`
+    /// or `@`, or that ends the text. Holds the whole target.
+    BadEscape(String),
     /// The duration is not `<digits>ms`, `<digits>s` or an ordered range of them.
     BadDuration(String),
     /// Two commas in a row, or a comma at the end.
@@ -184,7 +214,8 @@ impl fmt::Display for SpecError {
             Self::UnknownTarget(t) => write!(
                 f,
                 "unknown target `{t}`; use frontend, backend, commit_complete, commit_request, \
-                 command_complete=<tag> or a message kind such as query or ready_for_query"
+                 command_complete=<tag>, sql_contains=<text> or a message kind such as query or \
+                 ready_for_query"
             ),
             Self::AmbiguousTarget(t) => write!(
                 f,
@@ -196,6 +227,11 @@ impl fmt::Display for SpecError {
             Self::BadOccurrence(t) => {
                 write!(f, "bad occurrence `@{t}`; use @N or @N+ with N from 1")
             }
+            Self::BadEscape(t) => write!(
+                f,
+                "bad backslash in `{t}`; in sql_contains text write \\\\ for a backslash, \\, for a \
+                 comma and \\@ for an at sign"
+            ),
             Self::BadDuration(t) => write!(
                 f,
                 "bad duration `{t}`; use 50ms, 2s or an ordered range such as 50ms-200ms"
@@ -244,12 +280,11 @@ impl FromStr for Rule {
         if spec.is_empty() {
             return Err(SpecError::Empty);
         }
-        let mut parts = spec.split(',');
-        let head = parts.next().unwrap_or_default();
+        let (head, options) = split_head(spec);
         let mut rule = parse_head(head)?;
 
         let (mut p, mut name, mut conn) = (None, None, None);
-        for option in parts {
+        for option in options.into_iter().flat_map(|options| options.split(',')) {
             if option.is_empty() {
                 return Err(SpecError::EmptyOption);
             }
@@ -276,6 +311,30 @@ impl FromStr for Rule {
             rule = rule.on_connection(n);
         }
         Ok(rule)
+    }
+}
+
+/// Splits the head from the options at the first comma. In a head that holds
+/// `sql_contains=` a comma after a backslash belongs to the SQL text, so the
+/// split skips escaped characters there; any other head splits at the first
+/// comma, backslash or not.
+fn split_head(spec: &str) -> (&str, Option<&str>) {
+    let plain = spec.find(',').unwrap_or(spec.len());
+    if spec[..plain].contains(SQL_CONTAINS) {
+        let mut escaped = false;
+        for (i, c) in spec.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                ',' => return (&spec[..i], Some(&spec[i + 1..])),
+                _ => {}
+            }
+        }
+        return (spec, None);
+    }
+    match spec.split_once(',') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (spec, None),
     }
 }
 
@@ -367,11 +426,43 @@ fn simple(action: &'static str, rest: &str, what: Action) -> Result<Rule, SpecEr
 
 /// `selector` with an optional `@N` or `@N+`.
 fn target_matcher(target: &str) -> Result<Matcher, SpecError> {
+    if let Some(raw) = target.strip_prefix(SQL_CONTAINS) {
+        return sql_target(target, raw);
+    }
     let (selector_text, occ) = match target.rsplit_once('@') {
         Some((s, occ)) => (s, Some(occ)),
         None => (target, None),
     };
     let matcher = selector(selector_text)?;
+    match occ {
+        Some(occ) => occurrence(matcher, occ),
+        None => Ok(matcher),
+    }
+}
+
+/// `sql_contains=` text with its escapes, and an optional `@N` or `@N+` that
+/// follows the first unescaped `@`. `target` is the whole target, for errors.
+fn sql_target(target: &str, raw: &str) -> Result<Matcher, SpecError> {
+    let mut text = String::new();
+    let mut occ = None;
+    let mut chars = raw.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some((_, escaped @ ('\\' | ',' | '@'))) => text.push(escaped),
+                _ => return Err(SpecError::BadEscape(target.to_owned())),
+            },
+            '@' => {
+                occ = Some(&raw[i + 1..]);
+                break;
+            }
+            c => text.push(c),
+        }
+    }
+    if text.is_empty() {
+        return Err(SpecError::UnknownTarget(target.to_owned()));
+    }
+    let matcher = Matcher::sql_contains(text);
     match occ {
         Some(occ) => occurrence(matcher, occ),
         None => Ok(matcher),

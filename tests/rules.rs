@@ -178,11 +178,9 @@ async fn a_commit_cut_before_it_is_sent_never_reaches_the_server() {
 #[tokio::test]
 async fn a_cut_before_matched_sql_never_reaches_the_server() {
     let (upstream, log, server) = scripted_server().await;
-    let rule = Rule::new(
-        Matcher::sql_contains("insert into orders").nth(2),
-        Action::CutBefore,
-    )
-    .unwrap();
+    let rule = "cut-before:sql_contains=insert into orders@2"
+        .parse::<Rule>()
+        .unwrap();
     let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
     let mut client = logged_in(addr).await;
 

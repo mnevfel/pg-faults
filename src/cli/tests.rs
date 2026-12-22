@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use super::*;
-use pg_faults::{ConnectionStats, Event, Rule};
+use pg_faults::{ConnectionStats, Event, Matcher, Rule};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
@@ -146,6 +146,7 @@ fn the_help_covers_the_grammar_and_the_tls_limit() {
         "commit_complete",
         "commit_request",
         "command_complete=",
+        "sql_contains=",
         "@N+",
         "p=",
         "name=",
@@ -281,4 +282,27 @@ fn a_failed_accept_says_when_it_is_tried_again() {
         render(&event, since, true).unwrap(),
         r#"{"event":"accept_failed","t_ms":2500,"error":"too many open files","retry_in_ms":100}"#
     );
+}
+
+#[test]
+fn a_rule_on_sql_text_keeps_its_commas_and_spaces() {
+    let config = run(&with(&[
+        "--rule",
+        r"cut-before:sql_contains=INSERT INTO orders (id\, total)@2,name=second insert",
+        "--rule=cut-after:sql_contains=orders,conn=1",
+    ]));
+    assert_eq!(
+        config.rules[0].matcher(),
+        &Matcher::sql_contains("INSERT INTO orders (id, total)").nth(2)
+    );
+    assert_eq!(config.rules[0].name(), Some("second insert"));
+    assert_eq!(config.rules[1].matcher(), &Matcher::sql_contains("orders"));
+    assert_eq!(config.rules[1].connection(), Some(1));
+}
+
+#[test]
+fn the_help_explains_the_escapes_in_sql_text() {
+    for needle in ["ASCII case", "\\,", "\\@", "\\\\"] {
+        assert!(HELP.contains(needle), "the help does not mention {needle}");
+    }
 }
