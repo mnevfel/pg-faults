@@ -42,16 +42,17 @@
 //! | `commit_complete` | the server's `CommandComplete` with tag `COMMIT`: an explicit BEGIN ... COMMIT, not an autocommit statement (use `command_complete=INSERT 0 1`) |
 //! | `commit_request` | a client `Query` or `Parse` that is a bare COMMIT |
 //! | `command_complete=TAG` | a `CommandComplete` with exactly this tag, for example `command_complete=INSERT 0 1` |
-//! | `sql_contains=TEXT` | a client `Query` or `Parse` whose SQL contains TEXT, ASCII case aside, for example `sql_contains=INSERT INTO orders` (see below) |
+//! | `sql_contains=TEXT` | a client message that runs SQL containing TEXT, ASCII case aside: a `Query`, or the `Execute` of a prepared statement, for example `sql_contains=INSERT INTO orders` (see below) |
 //! | a message kind | `query`, `parse`, `bind`, `execute`, `sync`, `terminate` from the client; `command_complete`, `ready_for_query`, `error_response`, `data_row` and the other protocol names in snake case from the server |
 //!
 //! # SQL text
 //!
 //! `sql_contains=TEXT` is [`Matcher::sql_contains`]: a plain substring test
 //! that ignores ASCII case and nothing else (no whitespace normalisation, no
-//! SQL parsing, so string literals and comments match too). In the extended
-//! protocol only `Parse` carries the text; `Bind` and `Execute` of a prepared
-//! statement are not matched. TEXT runs to the first `@` that is not escaped,
+//! SQL parsing, so string literals and comments match too). It selects the
+//! message that runs the statement, a `Query` or the first `Execute` of a
+//! portal, not the `Parse`; the matcher's documentation lists what is counted
+//! and what is not followed. TEXT runs to the first `@` that is not escaped,
 //! or to the end of the target. It may hold spaces, `=`, `:` and `-` as they
 //! are. Three characters need a backslash because they end a part of the spec:
 //! `\,` for a comma (it separates options), `\@` for an at sign (it starts the
@@ -78,7 +79,7 @@
 //! // One Query in three waits 50 to 200 ms.
 //! let slow: Rule = "delay:query:50ms-200ms,p=0.33".parse().unwrap();
 //!
-//! // The second INSERT into orders never reaches the server. The comma
+//! // The second INSERT into orders never runs. The comma
 //! // inside the SQL text is escaped.
 //! let sql: Rule = r"cut-before:sql_contains=insert into orders (id\, total)@2"
 //!     .parse()

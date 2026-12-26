@@ -212,58 +212,57 @@ async fn a_cut_before_matched_sql_never_reaches_the_server() {
 }
 
 #[tokio::test]
-async fn sql_text_is_matched_at_parse_and_not_at_bind_or_execute() {
+async fn sql_text_is_matched_each_time_a_prepared_statement_runs() {
     let (upstream, log, server) = scripted_server().await;
-    // The Parse of the INSERT is the only message this rule can count.
-    let rule = Rule::new(
-        Matcher::sql_contains("insert into orders").nth(2),
-        Action::CutBefore,
-    )
-    .unwrap();
+    let rule = "cut-before:sql_contains=insert into orders@2"
+        .parse::<Rule>()
+        .unwrap();
     let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
     let mut client = logged_in(addr).await;
 
-    // One Parse, then Bind and Execute twice over the same statement: the
-    // text is seen once, so the second match never comes.
-    let mut batch = Vec::new();
-    batch.extend_from_slice(&parse("INSERT INTO orders VALUES (1)"));
-    for _ in 0..2 {
-        batch.extend_from_slice(&bind());
-        batch.extend_from_slice(&execute());
-    }
-    batch.extend_from_slice(&sync());
-    client.send(&batch).await;
+    // Parsed once; the Parse runs nothing and is not counted.
+    client
+        .send(&[parse_named("s1", "INSERT INTO orders VALUES (1)"), sync()].concat())
+        .await;
     client.read_until_ready().await;
-    client.send(&terminate()).await;
+    client.send(&run_prepared("s1")).await;
+    client.read_until_ready().await;
+    client.send(&run_prepared("s1")).await;
+    assert!(client.read_to_cut().await.is_empty());
 
-    let stats = joined(proxy).await.unwrap();
-    assert!(!stats.cut);
+    assert!(joined(proxy).await.unwrap().cut);
     joined(server).await;
     assert_eq!(
         labels(&log),
         [
             "startup",
             "Parse:INSERT INTO orders VALUES (1)",
-            "Bind",
-            "Execute",
+            "Sync",
             "Bind",
             "Execute",
             "Sync",
-            "Terminate"
+            "Bind",
+            "eof"
         ]
     );
-    assert!(faults(drain(&mut events)).is_empty());
+    let seen = faults(drain(&mut events));
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].occurrence, 2);
+    assert_eq!(
+        seen[0].message,
+        MessageKind::Frontend(FrontendKind::Execute)
+    );
 }
 
 #[tokio::test]
-async fn a_cut_before_a_matched_parse_stops_the_whole_batch() {
+async fn a_cut_before_a_matched_execute_sends_parse_and_bind_only() {
     let (upstream, log, server) = scripted_server().await;
     let rule = Rule::new(
         Matcher::sql_contains("insert into orders"),
         Action::CutBefore,
     )
     .unwrap();
-    let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+    let (addr, _events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
     let mut client = logged_in(addr).await;
 
     let mut batch = Vec::new();
@@ -272,13 +271,19 @@ async fn a_cut_before_a_matched_parse_stops_the_whole_batch() {
     batch.extend_from_slice(&execute());
     batch.extend_from_slice(&sync());
     client.send(&batch).await;
-    assert!(client.read_to_cut().await.is_empty());
+    client.read_to_cut().await;
 
     assert!(joined(proxy).await.unwrap().cut);
     joined(server).await;
-    assert_eq!(labels(&log), ["startup", "eof"]);
-    let seen = faults(drain(&mut events));
-    assert_eq!(seen[0].message, MessageKind::Frontend(FrontendKind::Parse));
+    assert_eq!(
+        labels(&log),
+        [
+            "startup",
+            "Parse:INSERT INTO orders VALUES (1)",
+            "Bind",
+            "eof"
+        ]
+    );
 }
 
 #[tokio::test]

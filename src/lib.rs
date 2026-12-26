@@ -9,6 +9,7 @@ mod rng;
 mod rule;
 mod session;
 pub mod spec;
+mod statements;
 
 pub use commit::{
     CommitReply, CommitWatcher, is_commit_request, is_commit_statement, is_commit_tag,

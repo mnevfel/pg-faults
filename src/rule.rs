@@ -74,7 +74,8 @@ enum Filter {
     CommandTag(String),
     /// A `Query` or `Parse` whose text is a bare COMMIT.
     CommitRequest,
-    /// A `Query` or `Parse` whose text contains this text, ASCII case aside.
+    /// A message that runs SQL whose text contains this text, ASCII case
+    /// aside: a `Query`, or the first `Execute` of a portal.
     SqlContains(String),
 }
 
@@ -82,7 +83,7 @@ enum Filter {
 /// other byte must match exactly, so text outside ASCII is compared as it is.
 /// Both are UTF-8, which cannot start a character in the middle of another, so
 /// a byte match is a match of whole characters.
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     let needle = needle.as_bytes();
     haystack
         .as_bytes()
@@ -174,13 +175,60 @@ impl Matcher {
     /// [`is_commit_statement`](crate::is_commit_statement)).
     ///
     /// This reads SQL text and fires before the server has seen the COMMIT. In
-    /// the extended protocol it selects the `Parse`, not the `Execute`.
+    /// the extended protocol it selects the `Parse`, not the `Execute`, so a
+    /// `COMMIT` that a client prepared once and runs again is not seen.
     pub fn commit_request() -> Self {
         Self::new(Direction::Frontend, None, Filter::CommitRequest)
     }
 
-    /// A `Query` or `Parse` from the client whose SQL text contains `text`, for
-    /// example `Matcher::sql_contains("INSERT INTO orders")`.
+    /// A message from the client that runs SQL whose text contains `text`, for
+    /// example `Matcher::sql_contains("INSERT INTO orders")`: a simple `Query`
+    /// with that text, or the `Execute` of a prepared statement with that
+    /// text.
+    ///
+    /// # What is counted
+    ///
+    /// One run of a statement is one selected message, so
+    /// [`nth`](Self::nth) and [`from`](Self::from) count runs, per connection.
+    ///
+    /// * A `Query` counts once, also when it holds several statements.
+    /// * An `Execute` counts when it is the first one of its portal. The text
+    ///   is that of the statement the portal was bound to, however long ago it
+    ///   was parsed, so a client that caches prepared statements (sqlx does) is
+    ///   seen every time it runs one. Further `Execute`s of the same portal
+    ///   (rows fetched in chunks) are not counted again.
+    /// * `Parse`, `Bind` and `Describe` run nothing and are not selected.
+    /// * A message counts when the client sends it, before the server has
+    ///   answered: it also counts if the server then rejects it, or skips it
+    ///   because of an earlier error in the same pipeline.
+    ///
+    /// # What is followed
+    ///
+    /// For each connection the proxy keeps which statement and portal names
+    /// hold the text, and the server's replies keep that in step: a `Parse` or
+    /// `Bind` the server rejects, `Close`, the replacement of the unnamed
+    /// statement and portal, the end of a transaction, and `DEALLOCATE ALL` and
+    /// `DISCARD ALL` however they are sent. `DEALLOCATE <name>` is followed
+    /// when it is the whole text of a simple `Query`.
+    ///
+    /// Not followed, so that runs pass unseen:
+    ///
+    /// * statements made with SQL `PREPARE`, however they are run: the text of
+    ///   `EXECUTE name` is only that, and a `Bind` of the name had no `Parse`
+    ///   (the `Query` with `PREPARE name AS ...` holds the text and is
+    ///   selected, although it runs nothing);
+    /// * statements run inside functions or triggers;
+    /// * some runs pipelined behind a batch that fails, before the error
+    ///   arrives: a message is judged as if everything sent before it
+    ///   succeeded, so such a run can also be counted wrongly;
+    /// * statements and portals with a name longer than 256 bytes, and more
+    ///   than 4096 matching statements, or portals, at a time;
+    /// * after more than 262144 messages of one connection are waiting for the
+    ///   server's reply, prepared statements on that connection;
+    /// * statements prepared before the proxy saw them, which cannot happen
+    ///   with a direct client but can behind a connection pooler.
+    ///
+    /// # The text
     ///
     /// * The comparison ignores ASCII case (`insert into ORDERS` matches) and
     ///   nothing else: whitespace is not normalised, so `INSERT  INTO` with two
@@ -190,26 +238,25 @@ impl Matcher {
     /// * It is plain text. The matcher does not parse SQL: it also matches
     ///   inside a string literal or a comment, and a multi-statement `Query`
     ///   matches if any of its statements contains the text.
-    /// * In the extended protocol only the `Parse` carries the text (the name of
-    ///   the prepared statement is not searched). `Bind` and `Execute` name a
-    ///   statement and are not matched: a statement parsed once and executed
-    ///   many times is matched once, at its `Parse`. A client that caches
-    ///   prepared statements, such as sqlx, sends no `Parse` for a statement it
-    ///   already prepared on that connection, so its later executions are not
-    ///   seen.
-    /// * A `Query` or `Parse` whose text is not valid UTF-8, or whose body is
-    ///   malformed, is not matched.
-    /// * Counting works as for the other matchers: [`nth`](Self::nth) and
-    ///   [`from`](Self::from) count the messages this matcher selects, per
-    ///   connection.
+    /// * Parameter values are not searched, nor is the name of a statement.
+    ///   Text that is not valid UTF-8 is never matched.
+    ///
+    /// # When the fault happens
     ///
     /// The match is on the client's message, so the rule fires before the
-    /// server has seen the statement: with [`Action::CutBefore`] it never does.
+    /// server runs the statement: with [`Action::CutBefore`] it never does.
+    /// With [`Action::CutAfter`] on an `Execute` the connection closes before
+    /// the client's `Sync` is forwarded, so outside a transaction block the
+    /// server does not commit the statement, unless it commits by itself while
+    /// it runs (`VACUUM`, a procedure with `COMMIT`); on a `Query` the server receives
+    /// the whole statement and, in autocommit, commits it. To lose the reply of
+    /// a committed statement use [`Action::DropReply`] on the server's
+    /// message, for example with [`Matcher::command_complete`].
     ///
     /// ```
     /// use pg_faults::{Action, Matcher, Rule};
     ///
-    /// // The second INSERT into orders of a connection never reaches the server.
+    /// // The second INSERT into orders of a connection never runs.
     /// let rule = Rule::new(
     ///     Matcher::sql_contains("insert into orders").nth(2),
     ///     Action::CutBefore,
@@ -220,7 +267,7 @@ impl Matcher {
     ///
     /// # Panics
     ///
-    /// If `text` is empty, which would select every `Query` and `Parse`; use
+    /// If `text` is empty, which would select every statement; use
     /// [`Matcher::frontend`] for that.
     pub fn sql_contains(text: impl Into<String>) -> Self {
         let text = text.into();
@@ -260,6 +307,16 @@ impl Matcher {
         self.occurrence
     }
 
+    /// The text of [`sql_contains`](Self::sql_contains). Which message runs it
+    /// depends on the connection's statements and portals, so the session
+    /// answers that, not [`selects_frontend`](Self::selects_frontend).
+    pub(crate) fn sql_text(&self) -> Option<&str> {
+        match &self.filter {
+            Filter::SqlContains(text) => Some(text),
+            _ => None,
+        }
+    }
+
     pub(crate) fn selects_frontend(&self, message: &FrontendMessage) -> bool {
         if self.direction != Direction::Frontend {
             return false;
@@ -273,10 +330,7 @@ impl Matcher {
         match &self.filter {
             Filter::None => true,
             Filter::CommitRequest => is_commit_request(message),
-            Filter::SqlContains(text) => message
-                .statement_sql()
-                .is_some_and(|sql| contains_ignore_ascii_case(sql, text)),
-            Filter::CommandTag(_) => false,
+            Filter::SqlContains(_) | Filter::CommandTag(_) => false,
         }
     }
 

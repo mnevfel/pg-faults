@@ -549,7 +549,7 @@ async fn a_cut_before_a_matched_insert_leaves_no_row() {
 }
 
 #[tokio::test]
-async fn a_cut_before_a_matched_parse_leaves_no_row() {
+async fn a_cut_before_a_matched_execute_leaves_no_row() {
     let t = target_or_skip!();
     let mut witness = direct(&t).await;
     let table = TestTable::create(&t, "sql_cut_ext", &mut witness).await;
@@ -566,11 +566,168 @@ async fn a_cut_before_a_matched_parse_leaves_no_row() {
     batch.extend_from_slice(&execute());
     batch.extend_from_slice(&sync());
     client.send(&batch).await;
-    // Not even ParseComplete: the Parse never reached the server.
+    // The server got Parse and Bind, not the Execute, and had flushed nothing.
     assert!(client.read_to_cut().await.is_empty());
     assert!(proxy.await.unwrap().unwrap().cut);
 
     assert_eq!(ids(&mut witness, &table).await, "");
+}
+
+/// Adds the next id, so every execution of the same statement leaves one more row.
+fn insert_next(table: &TestTable) -> String {
+    format!("INSERT INTO {table} SELECT coalesce(max(id), 0) + 1 FROM {table}")
+}
+
+async fn exchange(client: &mut Client, bytes: &[u8]) -> Vec<pg_faults::BackendMessage> {
+    client.send(bytes).await;
+    client.read_until_ready().await
+}
+
+fn tags(frames: &[pg_faults::BackendMessage]) -> Vec<&str> {
+    frames.iter().filter_map(|m| m.command_tag()).collect()
+}
+
+#[tokio::test]
+async fn a_later_execution_of_a_prepared_statement_is_cut() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    let table = TestTable::create(&t, "cached", &mut witness).await;
+
+    let rule = Rule::new(
+        Matcher::sql_contains(format!("insert into {table}")).nth(3),
+        Action::CutBefore,
+    )
+    .unwrap();
+    let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+    let prepare = [parse_named("ins", &insert_next(&table)), sync()].concat();
+    exchange(&mut client, &prepare).await;
+    for _ in 0..2 {
+        let done = exchange(&mut client, &run_prepared("ins")).await;
+        assert_eq!(tags(&done), ["INSERT 0 1"]);
+    }
+    client.send(&run_prepared("ins")).await;
+    client.read_to_cut().await;
+    assert_eq!(proxy.await.unwrap().unwrap().faults, 1);
+
+    assert_eq!(ids(&mut witness, &table).await, "1,2");
+}
+
+#[tokio::test]
+async fn a_cut_after_a_matched_execute_leaves_the_autocommit_statement_uncommitted() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    let table = TestTable::create(&t, "cut_after_execute", &mut witness).await;
+
+    // The Sync that would commit is behind the Execute and is never sent.
+    let rule = Rule::new(
+        Matcher::sql_contains(format!("insert into {table}")),
+        Action::CutAfter,
+    )
+    .unwrap();
+    let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+    let mut batch = parse_named("", &format!("INSERT INTO {table} VALUES (1)")).to_vec();
+    batch.extend_from_slice(&run_prepared(""));
+    client.send(&batch).await;
+    client.read_to_cut().await;
+    assert!(proxy.await.unwrap().unwrap().cut);
+
+    // Waits for the cut transaction to end, then finds the key free.
+    assert_eq!(insert_one(&mut witness, &table).await, None);
+}
+
+#[tokio::test]
+async fn statement_tracking_follows_what_the_server_does() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    let table = TestTable::create(&t, "tracking", &mut witness).await;
+
+    let rule = Rule::new(
+        Matcher::sql_contains(format!("insert into {table}")),
+        Action::delay(Duration::ZERO),
+    )
+    .unwrap();
+    let mut proxy = Proxy::bind("127.0.0.1:0", t.host_port.clone())
+        .await
+        .unwrap()
+        .with_rule(rule);
+    let addr = proxy.local_addr().unwrap();
+    let mut events = proxy.events();
+    let proxy = tokio::spawn(async move { proxy.accept_one().await });
+    let mut c = Client::connect(addr).await;
+    c.send(&startup(&t.user, &t.database)).await;
+    c.read_until_ready().await;
+    let mut faults = move || {
+        let mut n = 0;
+        while let Ok(event) = events.try_recv() {
+            n += u32::from(matches!(event, pg_faults::Event::Fault(_)));
+        }
+        n
+    };
+    let insert = insert_next(&table);
+    let prepare = |name: &str, sql: &str| [parse_named(name, sql), sync()].concat();
+
+    // A name in use: the server refuses the second Parse and keeps the first.
+    exchange(&mut c, &prepare("a", "SELECT 1")).await;
+    let refused = exchange(&mut c, &prepare("a", &insert)).await;
+    assert_eq!(sqlstate(&refused).as_deref(), Some("42P05"));
+    let ran = exchange(&mut c, &run_prepared("a")).await;
+    assert_eq!((tags(&ran), faults()), (vec!["SELECT 1"], 0));
+
+    // A statement parsed once, forgotten by each of the ways to drop it.
+    for forget in ["DEALLOCATE b", "DEALLOCATE ALL", "DISCARD ALL"] {
+        exchange(&mut c, &prepare("b", &insert)).await;
+        let ran = exchange(&mut c, &run_prepared("b")).await;
+        assert_eq!((tags(&ran), faults()), (vec!["INSERT 0 1"], 1), "{forget}");
+        run(&mut c, forget).await;
+        let gone = exchange(&mut c, &run_prepared("b")).await;
+        assert_eq!(sqlstate(&gone).as_deref(), Some("26000"), "{forget}");
+        assert_eq!(faults(), 0, "{forget}");
+    }
+
+    // Run from a prepared statement they keep the unnamed statement.
+    for forget in ["DEALLOCATE ALL", "DISCARD ALL"] {
+        exchange(&mut c, &prepare("drop", forget)).await;
+        exchange(&mut c, &prepare("", &insert)).await;
+        let dropped = exchange(&mut c, &run_prepared("drop")).await;
+        assert_eq!((tags(&dropped), faults()), (vec![forget], 0));
+        let ran = exchange(&mut c, &run_prepared("")).await;
+        assert_eq!((tags(&ran), faults()), (vec!["INSERT 0 1"], 1), "{forget}");
+    }
+
+    // Closing a statement leaves a portal bound from it usable, although the
+    // protocol documentation says otherwise: the Execute runs and is counted.
+    exchange(&mut c, &prepare("c", &insert)).await;
+    run(&mut c, "BEGIN").await;
+    let bind_and_close = [bind_portal("p", "c"), close(b'S', "c"), sync()].concat();
+    assert_eq!(sqlstate(&exchange(&mut c, &bind_and_close).await), None);
+    let ran = exchange(&mut c, &[execute_portal("p"), sync()].concat()).await;
+    assert_eq!((tags(&ran), faults()), (vec!["INSERT 0 1"], 1));
+    run(&mut c, "ROLLBACK").await;
+
+    // A Sync sent behind the Execute of a COPY is read in copy mode and
+    // ignored; the replies must still be counted right after it.
+    exchange(&mut c, &prepare("d", &insert)).await;
+    let mut copy = parse_named("", &format!("COPY {table} FROM STDIN")).to_vec();
+    copy.extend_from_slice(&run_prepared(""));
+    c.send(&copy).await;
+    // CopyData "90", CopyDone, Sync.
+    let data = [
+        encode_message(b'd', b"90\n"),
+        encode_message(b'c', &[]),
+        sync(),
+    ]
+    .concat();
+    let done = exchange(&mut c, &data).await;
+    assert_eq!(tags(&done), ["COPY 1"]);
+    let bad = exchange(&mut c, &prepare("e", &format!("{insert} )"))).await;
+    assert_eq!(sqlstate(&bad).as_deref(), Some("42601"));
+    let none = exchange(&mut c, &run_prepared("e")).await;
+    assert_eq!((sqlstate(&none).as_deref(), faults()), (Some("26000"), 0));
+    let ran = exchange(&mut c, &run_prepared("d")).await;
+    assert_eq!((tags(&ran), faults()), (vec!["INSERT 0 1"], 1));
+
+    c.send(&terminate()).await;
+    proxy.await.unwrap().expect("clean end");
 }
 
 #[tokio::test]

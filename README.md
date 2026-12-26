@@ -66,7 +66,7 @@ When a connection dies while COMMIT is in flight, the client cannot know whether
 - Message kinds for the messages a rule can select: `Query`, `Parse`, `Bind`, `Execute`, `Sync`, `Terminate`, `CommandComplete`, `ReadyForQuery`, `ErrorResponse` and the rest of the protocol's message set. An unknown tag is kept as `Unknown` and forwarded.
 - Recognition of a COMMIT. `CommitWatcher` follows the server's stream and marks the `CommandComplete` with tag `COMMIT` and the `ReadyForQuery` after it. `is_commit_request` recognises a bare COMMIT in a client `Query` or `Parse`.
 - A tokio proxy that forwards frames unchanged and answers `SSLRequest` and `GSSENCRequest` with `N`.
-- Rules: a `Matcher` (message kind, direction, n-th occurrence) and an `Action` (drop the reply to a COMMIT, cut, delay).
+- Rules: a `Matcher` (message kind, direction, SQL text, n-th occurrence) and an `Action` (drop the reply to a COMMIT, cut, delay). SQL text is matched each time the statement runs, also when the client prepared it earlier on the connection.
 - A seed for reproducible runs: probabilistic rules and jittered delays draw from a small built-in generator (SplitMix64), so the same seed and the same conversation give the same faults.
 - Events: a callback or a channel reports every connection, every fault that was applied and how each connection ended.
 - A `pg-faults` command that runs the proxy with rules written as short text specs, and prints the events as text or JSON lines.
@@ -147,14 +147,14 @@ async fn main() -> std::io::Result<()> {
 | `Matcher::commit_complete()` | the server's `CommandComplete` with tag `COMMIT`: the answer to an explicit `COMMIT`. With a transaction open the server committed; with none open it sends a `WARNING`, commits nothing and still sends the tag. An autocommit statement outside `BEGIN` does not match |
 | `Matcher::command_complete(tag)` | a `CommandComplete` with exactly this tag, for example `INSERT 0 1` for an autocommit `INSERT` |
 | `Matcher::commit_request()` | a `Query` or `Parse` whose text is a bare COMMIT, before the server has seen it |
-| `Matcher::sql_contains(text)` | a `Query` or `Parse` whose SQL text contains `text`, ignoring ASCII case, before the server has seen it. Plain substring, no SQL parsing; `Bind` and `Execute` are not matched (see Limits) |
+| `Matcher::sql_contains(text)` | a message that runs SQL containing `text`, ignoring ASCII case, before the server runs it: a simple `Query`, or the `Execute` of a prepared statement, however long ago it was parsed. One run counts once; `Parse` and `Bind` are not selected. Plain substring, no SQL parsing (see Limits) |
 
 ```rust
 use pg_faults::{Action, Matcher, Rule};
 
-// The second INSERT into orders of a connection never reaches the server:
-// its transaction, if there is one, is rolled back, and with autocommit the row
-// is never written.
+// The second INSERT into orders of a connection never runs, whether it is sent
+// as a Query or executed as a prepared statement: its transaction, if there is
+// one, is rolled back, and with autocommit the row is never written.
 let rule = Rule::new(
     Matcher::sql_contains("INSERT INTO orders").nth(2),
     Action::CutBefore,
@@ -220,7 +220,7 @@ A target is `frontend` or `backend` (every message in that direction), `commit_c
 | `cut-after:commit_complete@2` | the second COMMIT reply of a connection arrives, then the connection is cut |
 | `cut-before:commit_request` | the COMMIT never reaches the server, which rolls the transaction back |
 | `delay:query:50ms-200ms,p=0.3` | about 3 in 10 `Query` messages wait 50 to 200 ms |
-| `cut-before:sql_contains=INSERT INTO orders@2` | the second `Query` or `Parse` whose SQL contains `INSERT INTO orders` (in any letter case) never reaches the server |
+| `cut-before:sql_contains=INSERT INTO orders@2` | the second run of SQL that contains `INSERT INTO orders` (in any letter case), as a `Query` or a prepared statement, never happens |
 
 `sql_contains=` takes the text up to the first `@` that is not escaped, or to the end of the target. Spaces, `=`, `:` and `-` are kept as written. Three characters need a backslash because they end a part of the spec: `\,` for a comma (a comma separates options), `\@` for an at sign (it starts the occurrence) and `\\` for a backslash. Any other backslash in the text is an error, and the text cannot be empty. Quote the whole spec in a shell:
 
@@ -229,7 +229,9 @@ pg-faults --listen 127.0.0.1:6432 --upstream 127.0.0.1:5432 \
   --rule 'cut-before:sql_contains=INSERT INTO orders (id\, total)@2,conn=1'
 ```
 
-The comparison ignores ASCII case (`insert into ORDERS` matches) and nothing else: whitespace is not normalised, a letter outside ASCII must agree in case, and the text is searched as it is, so a match inside a string literal or a comment counts. The limits of SQL matching are listed under Limits.
+The comparison ignores ASCII case (`insert into ORDERS` matches) and nothing else: whitespace is not normalised, a letter outside ASCII must agree in case, and the text is searched as it is, so a match inside a string literal or a comment counts.
+
+The target selects the message that runs the statement. For a simple `Query` that is the `Query`. In the extended protocol only `Parse` carries the text, so the proxy remembers per connection which prepared statement and portal names hold it, and selects the `Execute`: the first one of each portal, so fetching the rows in chunks counts once. A client that caches prepared statements is seen every time it runs one. The limits of this are listed under Limits.
 
 `pg-faults --help` has the full grammar. In code the same text is `"cut-after:commit_complete@2".parse::<Rule>()`; see the `spec` module for the grammar and `SpecError` for what can go wrong.
 
@@ -257,7 +259,9 @@ async fn main() -> std::io::Result<()> {
 | retries the same `INSERT`, unique `order_ref` | fails with SQLSTATE 23505 | the user sees a failure for an order that exists |
 | `INSERT ... ON CONFLICT (order_ref) DO NOTHING` | inserts nothing | one row, and the retry is a success |
 
-In every case the first attempt fails with `sqlx::Error::Io` and the test reads the table through a direct connection to show that the row was committed. sqlx is a dev-dependency only (`default-features = false`, features `runtime-tokio` and `postgres`); the library does not depend on it. The tests need `PG_FAULTS_TEST_URL` like those in `tests/postgres.rs` and are skipped without it.
+A further test runs one `INSERT` three times on one connection. sqlx parses it once and then only binds and executes the cached statement; `Matcher::sql_contains(..).nth(3)` with `Action::CutBefore` still stops the third run, and the table holds two rows.
+
+In every case of the lost reply the first attempt fails with `sqlx::Error::Io` and the test reads the table through a direct connection to show that the row was committed. sqlx is a dev-dependency only (`default-features = false`, features `runtime-tokio` and `postgres`); the library does not depend on it. The tests need `PG_FAULTS_TEST_URL` like those in `tests/postgres.rs` and are skipped without it.
 
 ## Limits
 
@@ -267,8 +271,14 @@ In every case the first attempt fails with `sqlx::Error::Io` and the test reads 
 - Only an explicit `BEGIN` ... `COMMIT` is matched by `Matcher::commit_complete()` and `Rule::drop_commit_reply()`. A statement that commits by itself outside a transaction block (autocommit) is answered with its own tag, so it never matches: to lose the reply of an autocommit `INSERT`, use `Matcher::command_complete("INSERT 0 1")` (spec: `command_complete=INSERT 0 1`).
 - The server answers a `COMMIT` with no open transaction with a `WARNING` (SQLSTATE 25P01) and the same `COMMIT` tag, and commits nothing. `commit_complete` and `CommitWatcher` match that reply too: a match shows that the server answered a COMMIT, not that something was committed. The `WARNING` comes before the `CommandComplete`, so a drop rule delivers it and swallows the rest. The client-side `commit_request` matches the statement before the server has answered, with or without an open transaction.
 - COMMIT recognition on the client side reads SQL text. It does not see a COMMIT inside a multi-statement string, behind SQL comments, or `COMMIT PREPARED`. The server-side `CommitWatcher` has no such blind spot but sees a COMMIT only after the server has answered.
-- `Matcher::sql_contains` (spec: `sql_contains=`) reads the SQL text of a simple `Query` and of a `Parse`, and nothing else. `Bind` and `Execute` of a named prepared statement carry the statement's name, not its text, so they are not matched in this version. A statement that is parsed once and executed many times is matched once, at its `Parse`, and a client that caches prepared statements (sqlx does) sends no `Parse` for a statement it prepared earlier on the same connection: its later executions pass unseen, and `.nth(n)` counts `Parse` messages, not executions. To act on an execution, match the `Parse` or use `Matcher::frontend(FrontendKind::Execute)`, which counts every `Execute` whatever it runs.
-- The text match is a substring test, not SQL parsing. It ignores ASCII case only (a quoted identifier, which PostgreSQL treats as case sensitive, matches in any case), does not normalise whitespace (`INSERT  INTO` with two spaces is not `INSERT INTO`), looks inside string literals and comments, and matches a multi-statement `Query` when any statement contains the text. A `Query` or `Parse` that is not valid UTF-8 or is malformed is never matched. A `COPY ... FROM STDIN` data stream and a `FunctionCall` carry no SQL and are not matched.
+- `Matcher::sql_contains` (spec: `sql_contains=`) learns a prepared statement's text from the `Parse` the proxy forwards. These runs pass unseen: a statement made with SQL `PREPARE`, however it is run (`EXECUTE name` holds only the name, and the proxy sees no `Parse` for a `Bind` of it; the `Query` with `PREPARE name AS ...` holds the text and is selected although it runs nothing), statements run inside functions and triggers, `FunctionCall` messages and `COPY` data, which carry no SQL text, and statements prepared before the proxy saw them (not possible with a direct client, possible behind a connection pooler).
+- `DEALLOCATE ALL` and `DISCARD ALL` are followed however they are sent, `DEALLOCATE <name>` only when it is the whole text of a simple `Query`. A statement dropped in another way stays remembered until its name is parsed again, so an `Execute` that the server refuses can still be counted, and if SQL `PREPARE` then makes a new statement with that name, its runs are matched against the old text.
+- A message counts when the client sends it. A `Query` or `Execute` that the server then rejects, or skips because of an earlier error in the same pipeline, has been counted already.
+- A message is judged as if everything sent before it succeeded. Runs that a client pipelines behind a failing batch, before the error arrives, can be missed or counted wrongly. After an error, a client that mixes `Query` with extended messages without a `Sync` between them, an unnamed statement that was replaced in the failed batch, and an extended `COPY FROM STDIN` that fails before it reads data can also lead to a missed or wrong match later on that connection.
+- What is remembered per connection is bounded: names of up to 256 bytes, up to 4096 matching statements and 4096 matching portals at a time. If more than 262144 messages of one connection are waiting for the server's reply, prepared statements on that connection are no longer followed (a simple `Query` still is). Nothing reports that these limits were reached.
+- `cut-after` on a matched `Execute` closes the connection before the client's `Sync` is forwarded: outside a transaction block the server does not commit the statement, except one that commits by itself while it runs (`VACUUM`, `CREATE INDEX CONCURRENTLY`, a `CALL` of a procedure with `COMMIT`). On a `Query` the server receives the whole statement and, in autocommit, commits it. To lose the reply of a committed statement, drop the server's reply (`drop-reply:command_complete=INSERT 0 1`).
+- The text match is a substring test, not SQL parsing. It ignores ASCII case only (a quoted identifier, which PostgreSQL treats as case sensitive, matches in any case), does not normalise whitespace (`INSERT  INTO` with two spaces is not `INSERT INTO`), looks inside string literals and comments, does not look at parameter values, and matches a multi-statement `Query` when any statement contains the text. SQL that is not valid UTF-8 is never matched.
+- `Matcher::commit_request` reads `Query` and `Parse` only: a `COMMIT` that a client prepared once and runs again is not seen. The server-side `commit_complete` sees its reply.
 - Authentication is passed through untouched. The tests use a server that trusts the user (no password).
 - A delay holds the whole connection. Both directions are served by one task, so while the proxy waits to forward a message nothing moves the other way either: replies already waiting at the proxy are held up as well. It models a stalled link, not a slow one-way path. Delays need a tokio runtime with the time driver enabled (`#[tokio::main]` has it; a hand-built runtime needs `enable_time` or `enable_all`).
 - Rules see regular messages only. The startup-phase frames (`StartupMessage`, `SSLRequest`, `GSSENCRequest`, `CancelRequest`) are not matched and not counted.

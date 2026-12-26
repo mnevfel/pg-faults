@@ -15,14 +15,20 @@
 //! the way a real network failure strikes once: the retry opens a new
 //! connection and gets through.
 //!
+//! One more test shows a statement sqlx has cached: parsed once, and still
+//! selected by its SQL each time it runs.
+//!
 //! Like `tests/postgres.rs`, these tests run only when `PG_FAULTS_TEST_URL` is
 //! set (for example `postgres://postgres@127.0.0.1:5432/postgres`). Without it
 //! each test prints a note and returns.
 
-use pg_faults::{Proxy, Rule};
+use pg_faults::message::FrontendKind;
+use pg_faults::{Action, Event, FaultEvent, Matcher, MessageKind, Proxy, Rule};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection, Executor, PgConnection};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::task::JoinHandle;
 
 /// The test server's options, or `None` (after a note) when none is configured.
@@ -98,24 +104,37 @@ struct Scenario {
 impl Scenario {
     /// Returns `None` (after a note) when no test database is configured.
     async fn start(name: &str, unique_key: bool) -> Option<Self> {
+        let lost_reply = |_: &str| vec![Rule::drop_commit_reply().on_connection(1)];
+        Self::start_with(name, unique_key, lost_reply, |_| {}).await
+    }
+
+    /// As [`start`](Self::start), with rules that may name the scenario's table
+    /// and a handler for the proxy's events.
+    async fn start_with(
+        name: &str,
+        unique_key: bool,
+        rules: impl FnOnce(&str) -> Vec<Rule>,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Option<Self> {
         let server = server_options()?;
 
+        // The process id keeps two runs against one database apart; the time
+        // tells the sweep how old a leftover is.
+        let table = format!("{TABLE_PREFIX}{name}_{}_{}", std::process::id(), unix_now());
         let proxy = Proxy::bind(
             "127.0.0.1:0",
             format!("{}:{}", server.get_host(), server.get_port()),
         )
         .await
         .unwrap()
-        .with_rule(Rule::drop_commit_reply().on_connection(1));
+        .with_rules(rules(&table))
+        .with_event_handler(events);
         let proxy_port = proxy.local_addr().unwrap().port();
         let proxy = tokio::spawn(proxy.run());
         let app = server.clone().host("127.0.0.1").port(proxy_port);
 
         let mut direct = PgConnection::connect_with(&server).await.unwrap();
         sweep_stale_tables(&mut direct).await;
-        // The process id keeps two runs against one database apart; the time
-        // tells the sweep how old a leftover is.
-        let table = format!("{TABLE_PREFIX}{name}_{}_{}", std::process::id(), unix_now());
         let unique = if unique_key { "UNIQUE" } else { "" };
         // Built before the CREATE so a failing CREATE still drops what it made.
         let mut scenario = Self {
@@ -276,6 +295,60 @@ async fn retry_with_an_idempotency_key_is_safe() {
         .expect("the retry is accepted");
     assert_eq!(inserted, 0, "the key was already recorded");
     assert_eq!(s.rows_for("order-1").await, 1);
+}
+
+#[tokio::test]
+async fn a_cached_statement_is_cut_at_a_later_execution() {
+    let faults: Arc<Mutex<Vec<FaultEvent>>> = Arc::default();
+    let seen = faults.clone();
+    // The third INSERT of a connection never reaches the server. The second
+    // rule changes nothing and reports every Parse.
+    let rules = |table: &str| {
+        let third = Matcher::sql_contains(format!("insert into {table}")).nth(3);
+        let parses = Matcher::frontend(FrontendKind::Parse);
+        vec![
+            Rule::new(third, Action::CutBefore).unwrap(),
+            Rule::new(parses, Action::delay(Duration::ZERO)).unwrap(),
+        ]
+    };
+    let record = move |event| {
+        if let Event::Fault(fault) = event {
+            seen.lock().unwrap().push(fault);
+        }
+    };
+    let Some(mut s) = Scenario::start_with("cached", false, rules, record).await else {
+        return;
+    };
+
+    let insert = format!(
+        "INSERT INTO {} (order_ref, item) VALUES ($1, 'grinder')",
+        s.table
+    );
+    let mut app = PgConnection::connect_with(&s.app).await.unwrap();
+    for _ in 0..2 {
+        sqlx::query(&insert)
+            .bind("order-1")
+            .execute(&mut app)
+            .await
+            .unwrap();
+    }
+    let error = sqlx::query(&insert)
+        .bind("order-1")
+        .execute(&mut app)
+        .await
+        .expect_err("the third execution is cut");
+    assert!(is_connection_failure(&error), "{error:?}");
+    assert_eq!(s.rows_for("order-1").await, 2);
+
+    // sqlx parsed the statement once; the cut came at its third Execute.
+    let kinds: Vec<MessageKind> = faults.lock().unwrap().iter().map(|f| f.message).collect();
+    assert_eq!(
+        kinds,
+        [
+            MessageKind::Frontend(FrontendKind::Parse),
+            MessageKind::Frontend(FrontendKind::Execute)
+        ]
+    );
 }
 
 #[tokio::test]

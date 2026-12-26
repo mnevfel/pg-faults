@@ -390,21 +390,35 @@ fn named_parse(name: &str, sql: &str) -> FrontendMessage {
     fe(b'P', &body)
 }
 
+/// A `Bind` of the unnamed portal from the named statement, then its `Execute`.
+fn run_statement(s: &mut Session, name: &str) -> bool {
+    let mut body = vec![0];
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+    assert!(!fired(&s.frontend(&fe(b'B', &body))));
+    fired(&s.frontend(&fe(b'E', &[0, 0, 0, 0, 0])))
+}
+
 #[test]
-fn sql_contains_sees_the_text_of_a_query_and_of_a_parse() {
+fn sql_contains_sees_the_text_of_a_query_and_of_an_executed_statement() {
     let mut s = session(vec![sql_rule("INSERT INTO orders")]);
     assert!(!fired(&s.frontend(&query("SELECT 1"))));
     assert!(!fired(&s.frontend(&parse("INSERT INTO items VALUES (1)"))));
+    assert!(!run_statement(&mut s, ""));
     assert!(fired(
         &s.frontend(&query("INSERT INTO orders (ref) VALUES ('a')"))
     ));
     let mut s = session(vec![sql_rule("INSERT INTO orders")]);
-    assert!(fired(&s.frontend(&parse("insert into orders values ($1)"))));
+    assert!(!fired(
+        &s.frontend(&parse("insert into orders values ($1)"))
+    ));
+    assert!(run_statement(&mut s, ""));
     let mut s = session(vec![sql_rule("INSERT INTO orders")]);
-    assert!(fired(&s.frontend(&named_parse(
+    assert!(!fired(&s.frontend(&named_parse(
         "ins",
         "INSERT INTO orders VALUES ($1)"
     ))));
+    assert!(run_statement(&mut s, "ins"));
 }
 
 #[test]
@@ -446,15 +460,16 @@ fn sql_contains_does_not_see_the_statement_name_or_the_rest_of_the_extended_prot
     let mut s = session(vec![sql_rule("orders")]);
     // The name of a prepared statement is not SQL text.
     assert!(!fired(&s.frontend(&named_parse("orders", "SELECT 1"))));
-    // Bind and Execute name the statement; they carry no SQL text.
-    assert!(!fired(&s.frontend(&fe(b'B', b"\0orders\0\0\0\0\0\0\0\0"))));
+    assert!(!run_statement(&mut s, "orders"));
+    // Nor is the name of a portal.
     assert!(!fired(&s.frontend(&fe(b'E', b"orders\0\0\0\0\0"))));
     assert!(!fired(&s.frontend(&fe(b'D', b"Sorders\0"))));
     assert!(!fired(&s.frontend(&fe(b'C', b"Sorders\0"))));
     assert!(!fired(&s.frontend(&sync())));
-    assert!(fired(
+    assert!(!fired(
         &s.frontend(&named_parse("p", "SELECT * FROM orders"))
     ));
+    assert!(run_statement(&mut s, "p"));
 }
 
 #[test]
@@ -472,9 +487,10 @@ fn a_query_or_parse_that_is_not_readable_text_is_never_matched() {
     assert!(!fired(&s.frontend(&fe(b'Q', b"a"))));
     assert!(!fired(&s.frontend(&fe(b'Q', b"a\xff\0"))));
     assert!(!fired(&s.frontend(&fe(b'Q', b"a\0a\0"))));
-    assert!(!fired(&s.frontend(&fe(b'P', b"a"))));
-    assert!(!fired(&s.frontend(&fe(b'P', b"\0a"))));
-    assert!(!fired(&s.frontend(&fe(b'P', b"\0a\xff\0\0\0"))));
+    for body in [&b"a"[..], b"\0a", b"\0a\xff\0\0\0"] {
+        assert!(!fired(&s.frontend(&fe(b'P', body))));
+        assert!(!run_statement(&mut s, ""));
+    }
 }
 
 #[test]
@@ -486,7 +502,10 @@ fn sql_contains_counts_only_the_messages_it_selects() {
     assert!(!fired(&s.frontend(&query("INSERT INTO ORDERS VALUES (1)"))));
     assert!(!fired(&s.frontend(&query("SELECT 1"))));
     assert!(!fired(&s.frontend(&sync())));
-    assert!(fired(&s.frontend(&parse("INSERT INTO orders VALUES ($1)"))));
+    assert!(!fired(
+        &s.frontend(&parse("INSERT INTO orders VALUES ($1)"))
+    ));
+    assert!(run_statement(&mut s, ""));
     assert!(!fired(&s.frontend(&query("INSERT INTO ORDERS VALUES (3)"))));
 
     let mut s = session(vec![rule(
@@ -652,3 +671,5 @@ fn pattern(rules: Vec<Rule>) -> Vec<bool> {
 fn connection_zero_is_refused() {
     let _ = Rule::drop_commit_reply().on_connection(0);
 }
+
+mod prepared;

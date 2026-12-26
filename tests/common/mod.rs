@@ -130,6 +130,46 @@ pub fn sync() -> Bytes {
     encode_message(b'S', &[])
 }
 
+/// Parse of a named statement, without parameters.
+pub fn parse_named(name: &str, sql: &str) -> Bytes {
+    let mut body = name.as_bytes().to_vec();
+    body.push(0);
+    body.extend_from_slice(sql.as_bytes());
+    body.extend_from_slice(&[0, 0, 0]);
+    encode_message(b'P', &body)
+}
+
+/// Bind of `portal` to `statement`, without parameters.
+pub fn bind_portal(portal: &str, statement: &str) -> Bytes {
+    let mut body = Vec::new();
+    for name in [portal, statement] {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+    }
+    body.extend_from_slice(&[0; 6]);
+    encode_message(b'B', &body)
+}
+
+/// Execute of `portal`, without a row limit.
+pub fn execute_portal(portal: &str) -> Bytes {
+    let mut body = portal.as_bytes().to_vec();
+    body.extend_from_slice(&[0; 5]);
+    encode_message(b'E', &body)
+}
+
+/// Close of a statement (`b'S'`) or a portal (`b'P'`).
+pub fn close(what: u8, name: &str) -> Bytes {
+    let mut body = vec![what];
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    encode_message(b'C', &body)
+}
+
+/// Bind and Execute on the unnamed portal, then Sync.
+pub fn run_prepared(statement: &str) -> Vec<u8> {
+    [bind_portal("", statement), execute_portal(""), sync()].concat()
+}
+
 impl Client {
     /// Reads until the connection ends and returns every byte that arrived.
     /// A reset counts as an end, as a plain close does.

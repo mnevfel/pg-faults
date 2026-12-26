@@ -71,10 +71,12 @@ Rule specs:
                            needs command_complete=<tag>, e.g. 'INSERT 0 1'
     commit_request         a client Query or Parse that is a bare COMMIT
     command_complete=<tag> a CommandComplete with exactly this tag
-    sql_contains=<text>    a client Query or Parse whose SQL contains <text>,
-                           ignoring ASCII case; plain text, no SQL parsing. Only
-                           Parse carries SQL in the extended protocol: Bind and
-                           Execute of a prepared statement are not matched
+    sql_contains=<text>    a client message that runs SQL containing <text>,
+                           ignoring ASCII case; plain text, no SQL parsing. That
+                           is a Query, or the Execute of a prepared statement
+                           (also one parsed long before). One run counts once;
+                           Parse and Bind are not selected. Statements made
+                           with SQL PREPARE are not followed
     <kind>                 a message kind: query, parse, bind, execute, sync,
                            ready_for_query, error_response, data_row, ...
                            (copy_data and copy_done exist both ways: write

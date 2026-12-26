@@ -9,7 +9,8 @@ use crate::frame::{BackendMessage, FrontendMessage};
 use crate::message::BackendKind;
 use crate::proxy::Direction;
 use crate::rng::Rng;
-use crate::rule::{Action, MessageKind, Rule};
+use crate::rule::{Action, Matcher, MessageKind, Rule};
+use crate::statements::Statements;
 
 /// What to do with one message.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -32,23 +33,44 @@ pub(crate) struct Session {
     rng: Rng,
     swallowing: bool,
     connection: u64,
+    /// Present when a rule of this connection looks at SQL text.
+    statements: Option<Statements>,
 }
 
 impl Session {
     pub(crate) fn new(rules: Arc<Vec<Rule>>, rng: Rng, connection: u64) -> Self {
         let counts = vec![0; rules.len()];
+        let statements = Statements::new(&rules, connection);
         Self {
             rules,
             counts,
             rng,
             swallowing: false,
             connection,
+            statements,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn follows_statements(&self) -> bool {
+        self.statements.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_replies(&self) -> usize {
+        self.statements.as_ref().map_or(0, Statements::pending)
     }
 
     pub(crate) fn frontend(&mut self, message: &FrontendMessage) -> Step {
         let kind = MessageKind::Frontend(message.kind());
-        self.decide(Direction::Frontend, kind, |m| m.selects_frontend(message))
+        let hits = self.statements.as_mut().and_then(|s| s.frontend(message));
+        self.decide(Direction::Frontend, kind, |index, m| {
+            if m.sql_text().is_some() {
+                hits.as_ref().is_some_and(|hits| hits.contains(&index))
+            } else {
+                m.selects_frontend(message)
+            }
+        })
     }
 
     pub(crate) fn backend(&mut self, message: &BackendMessage) -> Step {
@@ -62,7 +84,10 @@ impl Session {
                 ..Step::default()
             };
         }
-        let mut step = self.decide(Direction::Backend, kind, |m| m.selects_backend(message));
+        if let Some(statements) = &mut self.statements {
+            statements.backend(message);
+        }
+        let mut step = self.decide(Direction::Backend, kind, |_, m| m.selects_backend(message));
         if step.swallowed {
             self.swallowing = true;
             step.cut = message.kind() == BackendKind::ReadyForQuery;
@@ -76,7 +101,7 @@ impl Session {
         &mut self,
         direction: Direction,
         kind: MessageKind,
-        selects: impl Fn(&crate::rule::Matcher) -> bool,
+        selects: impl Fn(usize, &Matcher) -> bool,
     ) -> Step {
         let mut step = Step {
             forward: true,
@@ -88,7 +113,7 @@ impl Session {
                 continue;
             }
             let matcher = rule.matcher();
-            if matcher.direction() != direction || !selects(matcher) {
+            if matcher.direction() != direction || !selects(index, matcher) {
                 continue;
             }
             self.counts[index] += 1;
