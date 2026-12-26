@@ -2,13 +2,14 @@
 
 Versions follow semantic versioning. Dates are ISO dates.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-26
 
 ### Added
 
-- `Matcher::sql_contains(text)` selects a client `Query` or `Parse` whose SQL text contains `text`, so a rule can cut or delay one statement, for example `Rule::new(Matcher::sql_contains("INSERT INTO orders").nth(2), Action::CutBefore)`. The comparison ignores ASCII case and nothing else (no whitespace normalisation, no SQL parsing). `.nth` and `.from` count the messages it selects, per connection, as for the other matchers. `Bind` and `Execute` of a prepared statement carry no SQL text and are not matched: a statement parsed once is matched once, at its `Parse`.
+- `Matcher::sql_contains(text)` selects the client message that runs SQL containing `text`, so a rule can cut or delay one statement, for example `Rule::new(Matcher::sql_contains("INSERT INTO orders").nth(2), Action::CutBefore)`. That message is a simple `Query`, or the first `Execute` of a portal whose prepared statement holds the text, also when the statement was parsed long before, as with a client that caches prepared statements. `Parse` and `Bind` are not selected, so one run counts once for `.nth` and `.from`. The comparison ignores ASCII case and nothing else (no whitespace normalisation, no SQL parsing).
+- For this the proxy follows each connection's prepared statements and portals: unnamed replacement, `Close`, the end of a transaction, `Parse` and `Bind` the server rejects, `DEALLOCATE`, `DISCARD ALL` and pipelining, with bounded memory. A connection with no `sql_contains` rule is not followed. What is not followed is listed under Limits in the README.
 - The spec grammar and the command line take it as the target `sql_contains=<text>`, for example `cut-before:sql_contains=INSERT INTO orders@2,conn=1`. In the text, `\,`, `\@` and `\\` stand for a comma, an at sign and a backslash; `SpecError::BadEscape` reports any other backslash. Specs without `sql_contains=` read exactly as before.
-- Tests against a real server show that a `CutBefore` on a matched `INSERT`, as a `Query` and as a `Parse`, leaves no row.
+- Tests against a real server, one of them with sqlx and its statement cache, cut a later execution of a prepared statement and check which rows the server kept.
 
 ## [0.1.1] - 2026-12-18
 

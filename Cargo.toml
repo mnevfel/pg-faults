@@ -1,6 +1,6 @@
 [package]
 name = "pg-faults"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "A PostgreSQL-aware fault-injection proxy for tests: parses wire protocol v3 frames and applies faults by message type."
