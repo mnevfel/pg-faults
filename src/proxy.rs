@@ -401,12 +401,13 @@ fn io_error(e: io::Error) -> Result<(), ProxyError> {
 /// The most that is read and discarded when a socket is closed in order.
 const CLOSE_DRAIN_MAX: usize = 16 << 20;
 
-/// Closes a socket so that what was written to it last still arrives.
+/// Closes a socket so that what was written to it still arrives. This is how a
+/// rule cuts a connection, once for each side.
 ///
 /// Closing a socket that holds unread bytes resets the connection, and a reset
-/// can discard data on its way to the peer. So this ends the stream first, then
-/// reads what has already arrived and throws it away. It does not wait: bytes
-/// that arrive later still cause a reset.
+/// can discard data that is still queued for the peer. So this ends the stream
+/// first, then reads what has already arrived and throws it away. It does not
+/// wait: bytes that arrive later still cause a reset.
 fn close_in_order(rx: OwnedReadHalf, tx: OwnedWriteHalf) {
     // Plain non-blocking reads, because tokio's `try_read` reports nothing to
     // read until the runtime has polled the socket again.
@@ -427,10 +428,8 @@ fn close_in_order(rx: OwnedReadHalf, tx: OwnedWriteHalf) {
 
 /// What happened when a message was dealt with.
 struct Delivered {
-    /// The whole message was written to the other side.
+    /// The whole message was written to the other side, not only a part of it.
     forwarded: bool,
-    /// Only a part of it was; the part must arrive before the end of the stream.
-    partly: bool,
     /// The connection must be closed now.
     cut: bool,
 }
@@ -468,7 +467,6 @@ async fn deliver(
     }
     Ok(Delivered {
         forwarded: step.forward,
-        partly: step.part.is_some(),
         cut: step.cut,
     })
 }
@@ -504,8 +502,8 @@ async fn serve_connection(
     // One task serves both directions, so the rules see the whole conversation
     // in order without locking. `read` is cancel safe; every write and every
     // delay happens in the branch body, outside the futures being raced.
-    // Returning drops both sockets, which is how a rule cuts a connection.
-    loop {
+    // A rule that cuts the connection leaves the loop with `stats.cut` set.
+    'serve: loop {
         tokio::select! {
             read = client_rx.read(&mut client_buf), if client_open => {
                 let n = match read {
@@ -553,10 +551,7 @@ async fn serve_connection(
                                 stats.frontend_frames += 1;
                             }
                             if done.cut {
-                                if done.partly {
-                                    close_in_order(server_rx, server_tx);
-                                }
-                                return Ok(stats);
+                                break 'serve;
                             }
                         }
                         Err(e) => return io_error(e).map(|()| stats),
@@ -592,10 +587,7 @@ async fn serve_connection(
                                 stats.backend_frames += 1;
                             }
                             if done.cut {
-                                if done.partly {
-                                    close_in_order(client_rx, client_tx);
-                                }
-                                return Ok(stats);
+                                break 'serve;
                             }
                         }
                         Err(e) => return io_error(e).map(|()| stats),
@@ -603,6 +595,10 @@ async fn serve_connection(
                 }
             }
         }
+    }
+    if stats.cut {
+        close_in_order(client_rx, client_tx);
+        close_in_order(server_rx, server_tx);
     }
     Ok(stats)
 }

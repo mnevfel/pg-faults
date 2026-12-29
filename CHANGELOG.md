@@ -10,6 +10,10 @@ Versions follow semantic versioning. Dates are ISO dates.
 - The spec grammar and the command line take it as `cut-inside:<target>:<bytes>`, for example `cut-inside:commit_complete:5`; `SpecError::BadBytes` reports a count that is not a whole number.
 - `FaultKind::CutInside { sent }` says how many bytes were sent. On the command line the text event reads `cut_inside after 5 bytes`, and every JSON fault event has a new field `sent_bytes`, `null` for the other faults.
 
+### Fixed
+
+- A cut by a rule no longer loses messages the proxy had already forwarded. When a side was slow to read and had sent bytes the proxy had not read, closing its socket reset the connection and dropped what was still queued for it, although the messages were reported as forwarded. Every cut now ends the stream in order on both sides. A side that sends more after the cut can still get a reset (see Limits in the README).
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

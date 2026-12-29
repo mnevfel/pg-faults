@@ -475,36 +475,33 @@ async fn a_large_part_of_a_message_arrives_before_the_connection_ends() {
     assert!(joined(proxy).await.unwrap().cut);
 }
 
-#[tokio::test]
-async fn a_part_that_is_still_queued_survives_unread_bytes_from_the_receiver() {
-    // The client is slow to read, so most of the part is still queued at the
-    // proxy when it closes, and the client has sent bytes the proxy never
-    // reads. Closing a socket with unread bytes resets the connection and
-    // drops that queue, unless the proxy takes care.
-    let row = encode_message(b'D', &vec![7u8; 1 << 20]);
-    let bytes = row.len() - 1000;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream = listener.local_addr().unwrap().to_string();
-    let reply = row.clone();
-    tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 256];
-        let _ = sock.read(&mut buf).await.unwrap();
-        sock.write_all(&encode_message(b'Z', b"I")).await.unwrap();
-        let _ = sock.read(&mut buf).await.unwrap();
-        sock.write_all(&reply).await.unwrap();
-        let _ = sock.read(&mut buf).await;
-    });
+/// A second handle on one end of the proxy, for [`send_at_the_fault`].
+type Sender = Arc<Mutex<Option<std::net::TcpStream>>>;
 
-    // The handler runs just before the cut, on the task that serves the
-    // connection: what the client sends there is unread when the proxy closes.
-    let sender: Arc<Mutex<Option<std::net::TcpStream>>> = Arc::default();
+/// Keeps a second handle on `stream` in `sender`, and gives `stream` a small
+/// receive buffer, so that what it does not read stays queued at the proxy.
+fn share(stream: tokio::net::TcpStream, sender: &Sender) -> tokio::net::TcpStream {
+    let stream = stream.into_std().unwrap();
+    tokio::net::TcpSocket::from_std_stream(stream.try_clone().unwrap())
+        .set_recv_buffer_size(32 * 1024)
+        .unwrap();
+    *sender.lock().unwrap() = Some(stream.try_clone().unwrap());
+    tokio::net::TcpStream::from_std(stream).unwrap()
+}
+
+/// A proxy that is sent `bytes` through `sender` when `rule` fires.
+///
+/// The handler runs just before the cut, on the task that serves the
+/// connection, so these bytes are unread when the proxy closes. Closing a
+/// socket with unread bytes resets the connection and drops what is still
+/// queued for the peer, unless the proxy takes care.
+async fn send_at_the_fault(
+    upstream: String,
+    rule: Rule,
+    bytes: bytes::Bytes,
+) -> (std::net::SocketAddr, Sender, JoinHandle<Outcome>) {
+    let sender = Sender::default();
     let late = sender.clone();
-    let rule = Rule::new(
-        Matcher::backend(BackendKind::DataRow),
-        Action::CutInside { bytes },
-    )
-    .unwrap();
     let proxy = Proxy::bind("127.0.0.1:0", upstream)
         .await
         .unwrap()
@@ -513,26 +510,119 @@ async fn a_part_that_is_still_queued_survives_unread_bytes_from_the_receiver() {
             if let Event::Fault(_) = event {
                 use std::io::Write;
                 let mut sock = late.lock().unwrap().take().expect("one fault");
-                sock.write_all(&query("more")).unwrap();
+                sock.write_all(&bytes).unwrap();
+                // Loopback can take a moment to deliver, and the proxy does
+                // not wait for bytes that arrive after it has closed.
+                std::thread::sleep(Duration::from_millis(50));
             }
         });
     let addr = proxy.local_addr().unwrap();
     let task = tokio::spawn(async move { proxy.accept_one().await });
-    let mut client = logged_in(addr).await;
-    let stream = client.stream.into_std().unwrap();
-    *sender.lock().unwrap() = Some(stream.try_clone().unwrap());
-    client.stream = tokio::net::TcpStream::from_std(stream).unwrap();
+    (addr, sender, task)
+}
 
-    client.send(&query("SELECT 1")).await;
+/// Waits, so that most of what was sent stays queued at the proxy, then checks
+/// that `expected` arrives and the stream ends in order.
+async fn assert_all_arrives(stream: &mut tokio::net::TcpStream, expected: &[u8]) {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut got = Vec::new();
-    let end = tokio::time::timeout(STEP, client.stream.read_to_end(&mut got))
+    let end = tokio::time::timeout(STEP, stream.read_to_end(&mut got))
         .await
         .expect("the connection was not cut");
-    assert_eq!(got.len(), bytes, "{end:?}");
-    assert!(got[..] == row[..bytes]);
+    assert_eq!(got.len(), expected.len(), "{end:?}");
+    assert!(got == expected);
     end.expect("the stream ends in order, not with a reset");
-    assert!(joined(task).await.unwrap().cut);
+}
+
+/// The server answers a query with a large DataRow, a CommandComplete and
+/// ReadyForQuery. The client is slow to read and has sent bytes the proxy
+/// never reads; still the first `arrives(row length)` bytes of the answer must
+/// reach it.
+async fn slow_client(rule: Rule, arrives: impl Fn(usize) -> usize) {
+    let row = encode_message(b'D', &vec![7u8; 1 << 20]);
+    let reply = [
+        &row[..],
+        &encode_message(b'C', b"SELECT 1\0"),
+        &encode_message(b'Z', b"I"),
+    ]
+    .concat();
+    let expected = reply[..arrives(row.len())].to_vec();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = sock.read(&mut buf).await.unwrap();
+        sock.write_all(&encode_message(b'Z', b"I")).await.unwrap();
+        let _ = sock.read(&mut buf).await.unwrap();
+        // The proxy may cut before it has read all of it.
+        let _ = sock.write_all(&reply).await;
+        let _ = sock.read(&mut buf).await;
+    });
+
+    let (addr, sender, proxy) = send_at_the_fault(upstream, rule, query("more")).await;
+    let mut client = logged_in(addr).await;
+    client.stream = share(client.stream, &sender);
+    client.send(&query("SELECT 1")).await;
+    assert_all_arrives(&mut client.stream, &expected).await;
+    assert!(joined(proxy).await.unwrap().cut);
+}
+
+#[tokio::test]
+async fn a_part_that_is_still_queued_survives_a_cut_inside() {
+    let bytes = (1 << 20) - 1000;
+    let row = Matcher::backend(BackendKind::DataRow);
+    let rule = Rule::new(row, Action::CutInside { bytes }).unwrap();
+    slow_client(rule, |_| bytes).await;
+}
+
+#[tokio::test]
+async fn a_message_that_is_still_queued_survives_a_cut_after_it() {
+    let row = Matcher::backend(BackendKind::DataRow);
+    slow_client(Rule::new(row, Action::CutAfter).unwrap(), |row| row).await;
+}
+
+#[tokio::test]
+async fn an_earlier_message_that_is_still_queued_survives_a_cut_before() {
+    let tag = Matcher::command_complete("SELECT 1");
+    slow_client(Rule::new(tag, Action::CutBefore).unwrap(), |row| row).await;
+}
+
+#[tokio::test]
+async fn an_earlier_message_that_is_still_queued_survives_a_dropped_reply() {
+    let tag = Matcher::command_complete("SELECT 1");
+    slow_client(Rule::new(tag, Action::DropReply).unwrap(), |row| row).await;
+}
+
+#[tokio::test]
+async fn a_cut_on_a_server_message_loses_nothing_that_was_sent_to_the_server() {
+    // The other side of the cut: the server is slow to read a large query that
+    // was forwarded, and has sent bytes the proxy never reads.
+    let rule = Rule::new(Matcher::command_complete("SELECT 1"), Action::CutBefore).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap().to_string();
+    let (addr, sender, proxy) = send_at_the_fault(upstream, rule, encode_message(b'Z', b"I")).await;
+    let large = query(&"x".repeat(1 << 20));
+    let expected = large.clone();
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut sock = share(sock, &sender);
+        let mut hello = vec![0u8; startup("app", "app").len()];
+        sock.read_exact(&mut hello).await.unwrap();
+        sock.write_all(&encode_message(b'Z', b"I")).await.unwrap();
+        // The proxy is forwarding the query once its first byte is here.
+        let mut first = [0u8; 1];
+        sock.read_exact(&mut first).await.unwrap();
+        sock.write_all(&encode_message(b'C', b"SELECT 1\0"))
+            .await
+            .unwrap();
+        assert_all_arrives(&mut sock, &expected[1..]).await;
+    });
+    let mut client = logged_in(addr).await;
+    client.send(&large).await;
+    assert!(client.read_to_cut().await.is_empty());
+    joined(server).await;
+    assert!(joined(proxy).await.unwrap().cut);
 }
 
 /// Runs `queries` simple queries through a proxy with a probabilistic rule and
@@ -638,9 +728,11 @@ async fn a_handler_sees_connections_and_faults_in_order() {
 #[tokio::test]
 async fn run_reports_how_each_connection_ended_instead_of_swallowing_it() {
     // An upstream that is not there: the connect error must surface.
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead = probe.local_addr().unwrap().to_string();
-    drop(probe);
+    // The port stays bound, without listening, so that no test running at the
+    // same time is given it.
+    let bound = tokio::net::TcpSocket::new_v4().unwrap();
+    bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let dead = bound.local_addr().unwrap().to_string();
     let mut proxy = Proxy::bind("127.0.0.1:0", dead).await.unwrap();
     let mut events = proxy.events();
     let addr = proxy.local_addr().unwrap();
