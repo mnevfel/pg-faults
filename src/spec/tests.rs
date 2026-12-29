@@ -85,6 +85,50 @@ fn cut_after_and_cut_before() {
 }
 
 #[test]
+fn a_cut_inside_takes_its_byte_count_after_the_target() {
+    assert_eq!(
+        ok("cut-inside:commit_complete@2:5"),
+        rule(
+            Matcher::commit_complete().nth(2),
+            Action::CutInside { bytes: 5 }
+        )
+    );
+    // The count follows the last colon; the text before it may hold others.
+    assert_eq!(
+        ok("cut-inside:sql_contains=x::int:12,conn=1"),
+        rule(
+            Matcher::sql_contains("x::int"),
+            Action::CutInside { bytes: 12 }
+        )
+        .on_connection(1)
+    );
+}
+
+#[test]
+fn a_cut_inside_needs_a_target_and_a_count_from_1() {
+    let missing = |what| SpecError::Missing {
+        action: "cut-inside",
+        what,
+    };
+    assert_eq!(err("cut-inside"), missing("a target after `:`"));
+    assert_eq!(
+        err("cut-inside:query"),
+        missing("a byte count after the target, as `:5`")
+    );
+    assert_eq!(err("cut-inside::5"), SpecError::UnknownTarget("".into()));
+    assert_eq!(
+        err("cut-inside:query:0"),
+        SpecError::Rule(RuleError::CutInsideNeedsBytes)
+    );
+    for bad in ["", "-1", "+5", "1.5", "5b", " 5", "99999999999999999999"] {
+        assert_eq!(
+            err(&format!("cut-inside:query:{bad}")),
+            SpecError::BadBytes(bad.into())
+        );
+    }
+}
+
+#[test]
 fn delays_are_fixed_or_a_range() {
     assert_eq!(
         ok("delay:frontend:50ms"),
@@ -401,6 +445,9 @@ fn every_error_says_what_was_wrong() {
         "cut-after:copy_data",
         "cut-after:query@0",
         "delay:query:5",
+        "cut-inside:query",
+        "cut-inside:query:x",
+        "cut-inside:query:0",
         "cut-after:query,",
         "cut-after:query,zzz",
         "cut-after:query,p=2",

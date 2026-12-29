@@ -375,6 +375,166 @@ async fn a_delay_holds_the_message_and_the_other_direction_with_it() {
     assert_eq!(seen[0].fault, FaultKind::Delay(delay));
 }
 
+/// A server that answers the startup message and then only listens. Its task
+/// returns every byte after the startup message, and whether the stream ended
+/// in order (false for a reset).
+async fn recording_server() -> (String, JoinHandle<(Vec<u8>, bool)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut hello = vec![0u8; startup("app", "app").len()];
+        sock.read_exact(&mut hello).await.unwrap();
+        sock.write_all(&encode_message(b'Z', b"I")).await.unwrap();
+        let mut got = Vec::new();
+        let ended = sock.read_to_end(&mut got).await;
+        (got, ended.is_ok())
+    });
+    (upstream, task)
+}
+
+/// Sizes around the parts of a frame of `len` bytes, each with the number of
+/// bytes that may arrive: never the whole frame.
+fn cut_sizes(len: usize) -> Vec<(usize, usize)> {
+    let mut sizes: Vec<_> = [1, 3, 5, 7, len - 1].map(|n| (n, n)).to_vec();
+    sizes.extend([len, len + 1, usize::MAX].map(|n| (n, len - 1)));
+    sizes
+}
+
+#[tokio::test]
+async fn a_client_message_cut_inside_reaches_the_server_only_in_part() {
+    let message = query("COMMIT");
+    for (bytes, sent) in cut_sizes(message.len()) {
+        let (upstream, server) = recording_server().await;
+        let rule = Rule::new(Matcher::commit_request(), Action::CutInside { bytes }).unwrap();
+        let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+        let mut client = logged_in(addr).await;
+        let before = query("SELECT 1");
+        // What follows the message in the same write must not arrive either.
+        client
+            .send(&[&before[..], &message, &query("SELECT 2")].concat())
+            .await;
+        assert!(client.read_to_cut().await.is_empty());
+
+        let (got, in_order) = joined(server).await;
+        assert_eq!(got, [&before[..], &message[..sent]].concat(), "{bytes}");
+        assert!(in_order, "{bytes}: the server saw a reset");
+        let stats = joined(proxy).await.expect("a cut is not an error");
+        assert!(stats.cut);
+        assert_eq!(stats.faults, 1);
+        assert_eq!(stats.frontend_frames, 2); // startup, SELECT 1
+        let seen = faults(drain(&mut events));
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].fault, FaultKind::CutInside { sent });
+        assert_eq!(seen[0].message, MessageKind::Frontend(FrontendKind::Query));
+    }
+}
+
+#[tokio::test]
+async fn a_server_message_cut_inside_reaches_the_client_only_in_part() {
+    let message = encode_message(b'C', b"COMMIT\0");
+    for (bytes, sent) in cut_sizes(message.len()) {
+        let (upstream, log, server) = scripted_server().await;
+        let rule = Rule::new(Matcher::commit_complete(), Action::CutInside { bytes }).unwrap();
+        let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+        let mut client = logged_in(addr).await;
+        client.send(&query("COMMIT")).await;
+
+        assert_eq!(client.read_to_cut().await, message[..sent], "{bytes}");
+        let stats = joined(proxy).await.expect("a cut is not an error");
+        assert!(stats.cut);
+        assert_eq!(stats.faults, 1);
+        assert_eq!(stats.backend_frames, 3); // the answer to the startup
+        assert_eq!(stats.swallowed_frames, 0);
+        // The server had the whole COMMIT, and saw the cut afterwards.
+        joined(server).await;
+        assert_eq!(labels(&log), ["startup", "Query:COMMIT", "eof"]);
+        let seen = faults(drain(&mut events));
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].fault, FaultKind::CutInside { sent });
+    }
+}
+
+#[tokio::test]
+async fn a_large_part_of_a_message_arrives_before_the_connection_ends() {
+    let message = query(&"x".repeat(4 << 20));
+    let bytes = message.len() - 100;
+    let (upstream, server) = recording_server().await;
+    let rule = Rule::new(
+        Matcher::frontend(FrontendKind::Query),
+        Action::CutInside { bytes },
+    )
+    .unwrap();
+    let (addr, _events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+    let mut client = logged_in(addr).await;
+    client.send(&message).await;
+
+    let (got, in_order) = joined(server).await;
+    assert_eq!(got.len(), bytes);
+    assert!(got[..] == message[..bytes] && in_order);
+    assert!(joined(proxy).await.unwrap().cut);
+}
+
+#[tokio::test]
+async fn a_part_that_is_still_queued_survives_unread_bytes_from_the_receiver() {
+    // The client is slow to read, so most of the part is still queued at the
+    // proxy when it closes, and the client has sent bytes the proxy never
+    // reads. Closing a socket with unread bytes resets the connection and
+    // drops that queue, unless the proxy takes care.
+    let row = encode_message(b'D', &vec![7u8; 1 << 20]);
+    let bytes = row.len() - 1000;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap().to_string();
+    let reply = row.clone();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = sock.read(&mut buf).await.unwrap();
+        sock.write_all(&encode_message(b'Z', b"I")).await.unwrap();
+        let _ = sock.read(&mut buf).await.unwrap();
+        sock.write_all(&reply).await.unwrap();
+        let _ = sock.read(&mut buf).await;
+    });
+
+    // The handler runs just before the cut, on the task that serves the
+    // connection: what the client sends there is unread when the proxy closes.
+    let sender: Arc<Mutex<Option<std::net::TcpStream>>> = Arc::default();
+    let late = sender.clone();
+    let rule = Rule::new(
+        Matcher::backend(BackendKind::DataRow),
+        Action::CutInside { bytes },
+    )
+    .unwrap();
+    let proxy = Proxy::bind("127.0.0.1:0", upstream)
+        .await
+        .unwrap()
+        .with_rule(rule)
+        .with_event_handler(move |event| {
+            if let Event::Fault(_) = event {
+                use std::io::Write;
+                let mut sock = late.lock().unwrap().take().expect("one fault");
+                sock.write_all(&query("more")).unwrap();
+            }
+        });
+    let addr = proxy.local_addr().unwrap();
+    let task = tokio::spawn(async move { proxy.accept_one().await });
+    let mut client = logged_in(addr).await;
+    let stream = client.stream.into_std().unwrap();
+    *sender.lock().unwrap() = Some(stream.try_clone().unwrap());
+    client.stream = tokio::net::TcpStream::from_std(stream).unwrap();
+
+    client.send(&query("SELECT 1")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut got = Vec::new();
+    let end = tokio::time::timeout(STEP, client.stream.read_to_end(&mut got))
+        .await
+        .expect("the connection was not cut");
+    assert_eq!(got.len(), bytes, "{end:?}");
+    assert!(got[..] == row[..bytes]);
+    end.expect("the stream ends in order, not with a reset");
+    assert!(joined(task).await.unwrap().cut);
+}
+
 /// Runs `queries` simple queries through a proxy with a probabilistic rule and
 /// returns the occurrences the rule fired on.
 async fn fired_occurrences(seed: u64, queries: usize) -> Vec<u64> {

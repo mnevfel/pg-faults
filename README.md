@@ -169,6 +169,7 @@ Narrow a matcher with `.nth(n)` (only the n-th selected message of a connection,
 | `Action::DropReply` | on a server message: swallows it and the rest of the reply up to and including `ReadyForQuery`, then closes the connection. With `Matcher::commit_complete()` this is the lost-reply case. |
 | `Action::CutAfter` | forwards the message, then closes the connection |
 | `Action::CutBefore` | closes the connection without forwarding the message: on a COMMIT, the server never gets it and rolls the transaction back |
+| `Action::CutInside { bytes }` | forwards the first `bytes` bytes of the message (type byte and length included, from 1, never the whole message), then closes the connection: the receiver gets a partial message and then the end of the stream. A COMMIT cut this way never commits; the server's reply to it cut this way leaves the transaction committed. |
 | `Action::delay(d)`, `Action::delay_between(min, max)` | holds the message back before forwarding it. **It holds the other direction too**: see Limits. |
 
 `Rule::drop_commit_reply()` and `Rule::cut_after(direction, n)` are shortcuts. `.with_probability(p)` makes a rule apply to a selected message only with probability `p`, drawn from the seed. `.on_connection(n)` limits a rule to the n-th connection the proxy accepted, so the connection a client opens after the fault is left alone. `.named(..)` puts a name into the fault events.
@@ -198,7 +199,7 @@ The proxy answers `SSLRequest` and `GSSENCRequest` with `N`, so `sslmode=require
 
 Events go to stderr, one line each (see the Quick start for a sample). A failed accept that will be retried is reported as well.
 
-With `--json` the same fault is `{"event":"fault","t_ms":1,"connection":1,"rule":0,"name":"lost reply","direction":"backend","message":"CommandComplete","occurrence":1,"fault":"drop_reply","delay_us":null}`. The other events are `listening`, `connected` and `closed`. `t_ms` counts from the start of the process.
+With `--json` the same fault is `{"event":"fault","t_ms":1,"connection":1,"rule":0,"name":"lost reply","direction":"backend","message":"CommandComplete","occurrence":1,"fault":"drop_reply","delay_us":null,"sent_bytes":null}`. `delay_us` is set for a delay, `sent_bytes` for a `cut_inside`. The other events are `listening`, `connected` and `closed`. `t_ms` counts from the start of the process.
 
 ### Rule specs
 
@@ -209,6 +210,7 @@ drop-commit-reply
 drop-reply:<target>
 cut-before:<target>
 cut-after:<target>
+cut-inside:<target>:<bytes>    bytes of the message to send first, from 1
 delay:<target>:<time>          time is 50ms, 2s or a range such as 50ms-200ms
 ```
 
@@ -219,6 +221,7 @@ A target is `frontend` or `backend` (every message in that direction), `commit_c
 | `drop-commit-reply,conn=1` | the first connection loses the reply to its COMMIT after the server committed; later connections are untouched |
 | `cut-after:commit_complete@2` | the second COMMIT reply of a connection arrives, then the connection is cut |
 | `cut-before:commit_request` | the COMMIT never reaches the server, which rolls the transaction back |
+| `cut-inside:commit_complete:5` | the server committed; the client gets the type byte and the length of the reply, then the connection is cut |
 | `delay:query:50ms-200ms,p=0.3` | about 3 in 10 `Query` messages wait 50 to 200 ms |
 | `cut-before:sql_contains=INSERT INTO orders@2` | the second run of SQL that contains `INSERT INTO orders` (in any letter case), as a `Query` or a prepared statement, never happens |
 
@@ -284,6 +287,7 @@ In every case of the lost reply the first attempt fails with `sqlx::Error::Io` a
 - Rules see regular messages only. The startup-phase frames (`StartupMessage`, `SSLRequest`, `GSSENCRequest`, `CancelRequest`) are not matched and not counted.
 - `Action::DropReply` swallows up to the next `ReadyForQuery`. If the client never sends the message that makes the server send one (a `Sync` after `Execute`, or the next `Query`), the connection stays swallowed until the client gives up. Messages the client sends in the meantime are still forwarded to the server.
 - A cut closes both sockets without a goodbye. The client sees end of stream, or a reset when the proxy still held unread bytes; the server sees the connection die without a `Terminate`.
+- `Action::CutInside` counts from the start of the frame and never sends the last byte, so a `bytes` as large as the message or larger is lowered to its length minus 1; the fault event has the number that was sent. After the part the proxy ends the stream, then reads and discards what the receiver had already sent (up to 16 MiB), because closing with unread bytes would reset the connection. It does not wait for more: if the receiver sends something after that, the connection is still reset, and a reset can discard bytes of the part that the receiver has not read yet. A partly sent message is not counted in `ConnectionStats`.
 - Seeds are per connection: each connection draws from a generator derived from the seed and the connection's number, the order in which the proxy accepted it. The faults of a run are reproducible when the conversation is.
 - `Event::Closed` is sent by `Proxy::run`; `Proxy::accept_one` returns the same outcome instead. A handler runs on the task of the connection and holds it up while it runs.
 - It is a test tool: no connection pooling, no access control, not meant for production traffic.

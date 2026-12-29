@@ -162,6 +162,44 @@ fn cut_before_does_not_deliver_the_message() {
 }
 
 #[test]
+fn a_cut_inside_sends_a_part_and_never_the_whole_message() {
+    let commit = query("COMMIT");
+    let len = commit.raw().len();
+    for (bytes, sent) in [
+        (1, 1),
+        (len - 1, len - 1),
+        (len, len - 1),
+        (usize::MAX, len - 1),
+    ] {
+        let mut s = session(vec![rule(
+            Matcher::commit_request(),
+            Action::CutInside { bytes },
+        )]);
+        assert_eq!(s.frontend(&query("SELECT 1")).part, None);
+        let step = s.frontend(&commit);
+        assert!(!step.forward && !step.swallowed && step.cut);
+        assert_eq!(step.part, Some(sent));
+        assert_eq!(step.fault.unwrap().fault, FaultKind::CutInside { sent });
+    }
+    // The shortest message: a type byte and a length, no body.
+    let mut s = session(vec![rule(
+        Matcher::frontend(FrontendKind::Sync),
+        Action::CutInside { bytes: 5 },
+    )]);
+    assert_eq!(s.frontend(&sync()).part, Some(4));
+}
+
+#[test]
+fn a_cut_inside_of_no_bytes_is_refused() {
+    for matcher in [Matcher::commit_request(), Matcher::commit_complete()] {
+        assert_eq!(
+            Rule::new(matcher, Action::CutInside { bytes: 0 }),
+            Err(RuleError::CutInsideNeedsBytes)
+        );
+    }
+}
+
+#[test]
 fn a_dropped_reply_runs_from_the_commit_tag_to_ready_for_query_and_then_cuts() {
     let mut s = session(vec![Rule::drop_commit_reply()]);
     // The earlier part of the reply is delivered.

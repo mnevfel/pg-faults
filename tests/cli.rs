@@ -80,9 +80,8 @@ fn json_field<'a>(line: &'a str, before: &str) -> &'a str {
     &line[start..end]
 }
 
-/// A client COMMITs through the binary, whose rule drops the reply: the server
-/// commits, the client sees the connection die. Returns the proxy's lines.
-async fn lost_commit(extra: &[&str], listening: &str) -> (Cli, Log) {
+/// Starts the binary in front of a scripted server and logs a client in.
+async fn started(extra: &[&str], listening: &str) -> (Cli, Log, Client) {
     let (upstream, log, _server) = scripted_server().await;
     let mut args = vec!["--listen", "127.0.0.1:0", "--upstream", upstream.as_str()];
     args.extend_from_slice(extra);
@@ -102,6 +101,13 @@ async fn lost_commit(extra: &[&str], listening: &str) -> (Cli, Log) {
     client.expect_ssl_declined().await;
     client.send(&startup("app", "app")).await;
     client.read_until_ready().await;
+    (cli, log, client)
+}
+
+/// A client COMMITs through the binary, whose rule drops the reply: the server
+/// commits, the client sees the connection die. Returns the proxy's lines.
+async fn lost_commit(extra: &[&str], listening: &str) -> (Cli, Log) {
+    let (cli, log, mut client) = started(extra, listening).await;
     client.send(&query("COMMIT")).await;
     let received = client.read_to_cut().await;
     assert!(
@@ -137,6 +143,7 @@ async fn a_lost_commit_reply_is_reported_as_json_lines() {
     assert!(fault.contains("\"message\":\"CommandComplete\""), "{fault}");
     assert!(fault.contains("\"fault\":\"drop_reply\""), "{fault}");
     assert!(fault.contains("\"delay_us\":null"), "{fault}");
+    assert!(fault.contains("\"sent_bytes\":null"), "{fault}");
 
     let closed = cli.line_with("\"event\":\"closed\"").await;
     assert!(closed.contains("\"ok\":true"), "{closed}");
@@ -169,6 +176,35 @@ async fn a_lost_commit_reply_is_reported_as_text_by_default() {
             .ends_with("1 encryption request declined, 1 fault, 2 frames swallowed, cut by a rule"),
         "{closed}"
     );
+}
+
+#[tokio::test]
+async fn a_cut_inside_a_message_reports_the_bytes_that_were_sent() {
+    let reply = b"C\0\0\0\x0bCOMMIT\0";
+    for (bytes, sent, text) in [("1", 1, "1 byte"), ("500", 11, "11 bytes")] {
+        let spec = format!("cut-inside:commit_complete:{bytes}");
+
+        let (mut cli, _log, mut client) =
+            started(&["--rule", &spec, "--json"], "\"event\":\"listening\"").await;
+        client.send(&query("COMMIT")).await;
+        assert_eq!(client.read_to_cut().await, reply[..sent]);
+        let fault = cli.line_with("\"event\":\"fault\"").await;
+        let end = format!("\"fault\":\"cut_inside\",\"delay_us\":null,\"sent_bytes\":{sent}}}");
+        assert!(fault.ends_with(&end), "{fault}");
+        // The message did not arrive, so it is not among the frames.
+        let closed = cli.line_with("\"event\":\"closed\"").await;
+        assert!(closed.contains("\"backend_frames\":3,"), "{closed}");
+        assert!(closed.contains("\"cut\":true"), "{closed}");
+
+        let (mut cli, _log, mut client) = started(&["--rule", &spec], "listening on ").await;
+        client.send(&query("COMMIT")).await;
+        assert_eq!(client.read_to_cut().await, reply[..sent]);
+        let fault = cli.line_with(" fault: ").await;
+        let end = format!(
+            "conn 1 fault: cut_inside after {text} on backend CommandComplete (rule 0, occurrence 1)"
+        );
+        assert!(fault.ends_with(&end), "{fault}");
+    }
 }
 
 #[test]

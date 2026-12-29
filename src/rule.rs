@@ -379,6 +379,22 @@ pub enum Action {
     CutBefore,
     /// Forwards the message, then closes the connection to both sides.
     CutAfter,
+    /// Forwards the first bytes of the message, then closes the connection to
+    /// both sides: the link breaks in the middle of a frame.
+    ///
+    /// The receiver is left with a partial message and then the end of the
+    /// stream, which drivers often handle in other code than an end between
+    /// two messages. A COMMIT cut this way is never run, so the server rolls
+    /// the transaction back; the `CommandComplete` of a COMMIT cut this way
+    /// leaves the transaction committed.
+    CutInside {
+        /// How many bytes to forward, counted from the start of the frame:
+        /// the type byte, four bytes of length, then the body. At least 1.
+        ///
+        /// The message never arrives whole: a number as large as the frame or
+        /// larger forwards all of it but the last byte.
+        bytes: usize,
+    },
     /// For a message from the server: swallows it and every following message
     /// up to and including the next `ReadyForQuery`, then closes the
     /// connection to both sides.
@@ -417,6 +433,9 @@ pub enum RuleError {
     /// [`Action::DropReply`] needs a matcher on server messages: the reply to
     /// a message is only known once the server sends it.
     DropReplyNeedsServerMessage,
+    /// [`Action::CutInside`] needs at least one byte to forward: with none it
+    /// would be [`Action::CutBefore`].
+    CutInsideNeedsBytes,
 }
 
 impl fmt::Display for RuleError {
@@ -425,6 +444,9 @@ impl fmt::Display for RuleError {
             Self::DropReplyNeedsServerMessage => {
                 f.write_str("DropReply needs a matcher on messages from the server")
             }
+            Self::CutInsideNeedsBytes => f.write_str(
+                "CutInside needs at least 1 byte to forward; use CutBefore to forward nothing",
+            ),
         }
     }
 }
@@ -465,6 +487,9 @@ impl Rule {
     pub fn new(matcher: Matcher, action: Action) -> Result<Self, RuleError> {
         if action == Action::DropReply && matcher.direction() != Direction::Backend {
             return Err(RuleError::DropReplyNeedsServerMessage);
+        }
+        if action == (Action::CutInside { bytes: 0 }) {
+            return Err(RuleError::CutInsideNeedsBytes);
         }
         Ok(Self {
             name: None,

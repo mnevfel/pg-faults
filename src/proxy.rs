@@ -10,14 +10,14 @@
 //! both directions (see [`Action::Delay`](crate::Action::Delay)).
 
 use std::fmt;
-use std::io;
-use std::net::SocketAddr;
+use std::io::{self, Read};
+use std::net::{Shutdown, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -74,6 +74,9 @@ impl std::error::Error for ProxyError {
 }
 
 /// What one connection carried.
+///
+/// A message of which [`Action::CutInside`](crate::Action::CutInside) sent a
+/// part did not arrive and is not counted as forwarded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionStats {
     /// Frames forwarded from the client to the server.
@@ -395,16 +398,46 @@ fn io_error(e: io::Error) -> Result<(), ProxyError> {
     }
 }
 
+/// The most that is read and discarded when a socket is closed in order.
+const CLOSE_DRAIN_MAX: usize = 16 << 20;
+
+/// Closes a socket so that what was written to it last still arrives.
+///
+/// Closing a socket that holds unread bytes resets the connection, and a reset
+/// can discard data on its way to the peer. So this ends the stream first, then
+/// reads what has already arrived and throws it away. It does not wait: bytes
+/// that arrive later still cause a reset.
+fn close_in_order(rx: OwnedReadHalf, tx: OwnedWriteHalf) {
+    // Plain non-blocking reads, because tokio's `try_read` reports nothing to
+    // read until the runtime has polled the socket again.
+    let Ok(Ok(mut socket)) = rx.reunite(tx).map(TcpStream::into_std) else {
+        return;
+    };
+    let _ = socket.shutdown(Shutdown::Write);
+    let mut scratch = [0u8; 16 * 1024];
+    let mut drained = 0;
+    while drained < CLOSE_DRAIN_MAX {
+        match socket.read(&mut scratch) {
+            Ok(n) if n > 0 => drained += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            _ => break,
+        }
+    }
+}
+
 /// What happened when a message was dealt with.
 struct Delivered {
-    /// The message was written to the other side.
+    /// The whole message was written to the other side.
     forwarded: bool,
+    /// Only a part of it was; the part must arrive before the end of the stream.
+    partly: bool,
     /// The connection must be closed now.
     cut: bool,
 }
 
 /// Applies the engine's verdict on one message: reports the fault, waits if a
-/// delay was asked for, forwards the message unless it was dropped.
+/// delay was asked for, forwards the message, or the part of it that the verdict
+/// allows.
 async fn deliver(
     step: Step,
     raw: &[u8],
@@ -427,12 +460,15 @@ async fn deliver(
     }
     if step.forward {
         out.write_all(raw).await?;
+    } else if let Some(part) = step.part {
+        out.write_all(&raw[..part]).await?;
     }
     if step.cut {
         stats.cut = true;
     }
     Ok(Delivered {
         forwarded: step.forward,
+        partly: step.part.is_some(),
         cut: step.cut,
     })
 }
@@ -517,6 +553,9 @@ async fn serve_connection(
                                 stats.frontend_frames += 1;
                             }
                             if done.cut {
+                                if done.partly {
+                                    close_in_order(server_rx, server_tx);
+                                }
                                 return Ok(stats);
                             }
                         }
@@ -553,6 +592,9 @@ async fn serve_connection(
                                 stats.backend_frames += 1;
                             }
                             if done.cut {
+                                if done.partly {
+                                    close_in_order(client_rx, client_tx);
+                                }
                                 return Ok(stats);
                             }
                         }

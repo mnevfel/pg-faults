@@ -140,6 +140,7 @@ fn the_help_covers_the_grammar_and_the_tls_limit() {
         "drop-reply:",
         "cut-before:",
         "cut-after:",
+        "cut-inside:",
         "delay:",
         "frontend",
         "backend",

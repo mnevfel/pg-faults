@@ -52,7 +52,7 @@ TLS:
   and stricter fail by design.
 
 Rule specs:
-  <action>[:<target>][:<time>][,<option>]...
+  <action>[:<target>][:<bytes> or :<time>][,<option>]...
 
   Actions
     drop-commit-reply      the server commits, the client never hears it, then
@@ -61,6 +61,10 @@ Rule specs:
                            ReadyForQuery, then cut the connection
     cut-before:<target>    close the connection instead of forwarding the message
     cut-after:<target>     forward the message, then close the connection
+    cut-inside:<target>:<bytes>
+                           forward the first <bytes> bytes of the message, then
+                           close the connection. Counts from 1, type byte and
+                           length included; the last byte is never sent
     delay:<target>:<time>  hold the message back; <time> is 50ms, 2s or a range
                            such as 50ms-200ms. The other direction waits too
 
@@ -96,6 +100,7 @@ Rule specs:
   Examples
     drop-commit-reply,conn=1
     cut-after:commit_complete@2
+    cut-inside:commit_request:8
     delay:query:50ms-200ms,p=0.3,name=slow
     cut-before:commit_request
     cut-before:sql_contains=INSERT INTO orders@2,conn=1
@@ -244,6 +249,7 @@ fn fault_name(fault: FaultKind) -> &'static str {
         FaultKind::Delay(_) => "delay",
         FaultKind::CutBefore => "cut_before",
         FaultKind::CutAfter => "cut_after",
+        FaultKind::CutInside { .. } => "cut_inside",
         FaultKind::DropReply => "drop_reply",
         _ => "other",
     }
@@ -271,20 +277,26 @@ pub(crate) fn render(event: &Event, since: Duration, json: bool) -> Option<Strin
                 FaultKind::Delay(d) => Some(d),
                 _ => None,
             };
+            let sent = match f.fault {
+                FaultKind::CutInside { sent } => Some(sent),
+                _ => None,
+            };
             if json {
                 let rule_name = f
                     .rule_name
                     .as_deref()
                     .map_or("null".to_owned(), json_string);
                 let delay_us = delay.map_or("null".to_owned(), |d| d.as_micros().to_string());
+                let sent_bytes = sent.map_or("null".to_owned(), |n| n.to_string());
                 format!(
-                    r#"{{"event":"fault","t_ms":{t_ms},"connection":{},"rule":{},"name":{rule_name},"direction":"{direction}","message":"{kind}","occurrence":{},"fault":"{name}","delay_us":{delay_us}}}"#,
+                    r#"{{"event":"fault","t_ms":{t_ms},"connection":{},"rule":{},"name":{rule_name},"direction":"{direction}","message":"{kind}","occurrence":{},"fault":"{name}","delay_us":{delay_us},"sent_bytes":{sent_bytes}}}"#,
                     f.connection, f.rule, f.occurrence
                 )
             } else {
-                let what = match delay {
-                    Some(d) => format!("delay {d:?}"),
-                    None => name.to_owned(),
+                let what = match (delay, sent) {
+                    (Some(d), _) => format!("delay {d:?}"),
+                    (_, Some(n)) => format!("{name} after {}", plural(n as u64, "byte")),
+                    _ => name.to_owned(),
                 };
                 let label = f
                     .rule_name

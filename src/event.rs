@@ -22,6 +22,13 @@ pub enum FaultKind {
     CutBefore,
     /// The message was forwarded and the connection was closed after it.
     CutAfter,
+    /// Only the first `sent` bytes of the message were forwarded and the
+    /// connection was closed after them.
+    CutInside {
+        /// The number of bytes, type byte and length field included. Less than
+        /// the rule asked for if the message was not longer than that.
+        sent: usize,
+    },
     /// The message and the rest of the reply up to `ReadyForQuery` were
     /// swallowed; the connection is closed once that `ReadyForQuery` has been
     /// swallowed.

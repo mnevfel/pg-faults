@@ -504,6 +504,52 @@ async fn a_commit_cut_before_it_is_sent_is_rolled_back() {
     assert_eq!(insert_one(&mut witness, &table).await, None);
 }
 
+#[tokio::test]
+async fn a_commit_cut_inside_never_commits() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    // Only the type byte, the header, part of the text, all but the last byte.
+    for (i, bytes) in [1, 5, 8, usize::MAX].into_iter().enumerate() {
+        let table = TestTable::create(&t, &format!("cut_inside_{i}"), &mut witness).await;
+        let rule = Rule::new(Matcher::commit_request(), Action::CutInside { bytes }).unwrap();
+        let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+        run(&mut client, "BEGIN").await;
+        run(&mut client, &format!("INSERT INTO {table} VALUES (1)")).await;
+        client.send(&query("COMMIT")).await;
+        assert!(client.read_to_cut().await.is_empty());
+        assert!(proxy.await.unwrap().unwrap().cut);
+
+        // Waits for the end of the cut transaction, then finds the key free.
+        assert_eq!(insert_one(&mut witness, &table).await, None, "{bytes}");
+    }
+}
+
+#[tokio::test]
+async fn a_commit_reply_cut_inside_leaves_the_transaction_committed() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    let reply = encode_message(b'C', b"COMMIT\0");
+    for (i, bytes) in [1, 5, 8, usize::MAX].into_iter().enumerate() {
+        let table = TestTable::create(&t, &format!("reply_inside_{i}"), &mut witness).await;
+        let rule = Rule::new(Matcher::commit_complete(), Action::CutInside { bytes }).unwrap();
+        let (mut client, proxy) = connected_with(&t, vec![rule]).await;
+        run(&mut client, "BEGIN").await;
+        run(&mut client, &format!("INSERT INTO {table} VALUES (1)")).await;
+        client.send(&query("COMMIT")).await;
+        // The client is left with a part of the reply and a dead connection.
+        let got = client.read_to_cut().await;
+        assert_eq!(got, reply[..bytes.min(reply.len() - 1)]);
+        assert!(proxy.await.unwrap().unwrap().cut);
+
+        // The server committed: the same key again is a duplicate.
+        assert_eq!(
+            insert_one(&mut witness, &table).await.as_deref(),
+            Some("23505"),
+            "{bytes}"
+        );
+    }
+}
+
 /// The ids in the table, in order, read on the witness connection as one
 /// comma-separated string (empty for an empty table).
 async fn ids(witness: &mut Client, table: &TestTable) -> String {

@@ -17,6 +17,8 @@ use crate::statements::Statements;
 pub(crate) struct Step {
     /// Send the message on to the other side.
     pub forward: bool,
+    /// Send only this many bytes of the message, fewer than it has.
+    pub part: Option<usize>,
     /// The message was swallowed by a reply drop.
     pub swallowed: bool,
     /// Wait this long before sending it.
@@ -64,7 +66,8 @@ impl Session {
     pub(crate) fn frontend(&mut self, message: &FrontendMessage) -> Step {
         let kind = MessageKind::Frontend(message.kind());
         let hits = self.statements.as_mut().and_then(|s| s.frontend(message));
-        self.decide(Direction::Frontend, kind, |index, m| {
+        let len = message.raw().len();
+        self.decide(Direction::Frontend, kind, len, |index, m| {
             if m.sql_text().is_some() {
                 hits.as_ref().is_some_and(|hits| hits.contains(&index))
             } else {
@@ -87,7 +90,10 @@ impl Session {
         if let Some(statements) = &mut self.statements {
             statements.backend(message);
         }
-        let mut step = self.decide(Direction::Backend, kind, |_, m| m.selects_backend(message));
+        let len = message.raw().len();
+        let mut step = self.decide(Direction::Backend, kind, len, |_, m| {
+            m.selects_backend(message)
+        });
         if step.swallowed {
             self.swallowing = true;
             step.cut = message.kind() == BackendKind::ReadyForQuery;
@@ -96,11 +102,12 @@ impl Session {
     }
 
     /// Counts the message for every rule that selects it and applies the first
-    /// rule that fires.
+    /// rule that fires. `len` is the length of the whole frame.
     fn decide(
         &mut self,
         direction: Direction,
         kind: MessageKind,
+        len: usize,
         selects: impl Fn(usize, &Matcher) -> bool,
     ) -> Step {
         let mut step = Step {
@@ -143,6 +150,14 @@ impl Session {
                 Action::CutAfter => {
                     step.cut = true;
                     FaultKind::CutAfter
+                }
+                Action::CutInside { bytes } => {
+                    // Never the whole message; a frame has at least 5 bytes.
+                    let sent = bytes.min(len - 1);
+                    step.forward = false;
+                    step.part = Some(sent);
+                    step.cut = true;
+                    FaultKind::CutInside { sent }
                 }
                 Action::DropReply => {
                     step.forward = false;

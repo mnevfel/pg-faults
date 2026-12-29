@@ -9,11 +9,13 @@
 //!          | "drop-reply:" target
 //!          | "cut-before:" target
 //!          | "cut-after:"  target
+//!          | "cut-inside:" target ":" bytes
 //!          | "delay:" target ":" duration
 //! target   = selector [ occ ]
 //! selector = ... | "sql_contains=" TEXT     see Targets; TEXT escapes \\ \, \@
 //! occ      = "@" N          the N-th selected message of a connection
 //!          | "@" N "+"      the N-th and every later one
+//! bytes    = digits                      from 1, counted from the type byte
 //! duration = time | time "-" time        a fixed wait, or a range
 //! time     = digits ( "ms" | "s" )
 //! option   = "p=" P         apply with probability P (0 to 1)
@@ -32,6 +34,7 @@
 //! | `drop-reply:T` | swallows the server message T and the reply after it up to `ReadyForQuery`, then cuts | [`Action::DropReply`] |
 //! | `cut-before:T` | closes the connection instead of forwarding T | [`Action::CutBefore`] |
 //! | `cut-after:T` | forwards T, then closes the connection | [`Action::CutAfter`] |
+//! | `cut-inside:T:N` | forwards the first N bytes of T, never all of it, then closes the connection | [`Action::CutInside`] |
 //! | `delay:T:D` | holds T back for D before forwarding it (and the other direction with it) | [`Action::Delay`] |
 //!
 //! # Targets
@@ -76,6 +79,9 @@
 //! // The second COMMIT reply of a connection arrives, then the line goes dead.
 //! let cut: Rule = "cut-after:commit_complete@2".parse().unwrap();
 //!
+//! // The COMMIT breaks off after 8 of its bytes, so it never runs.
+//! let torn: Rule = "cut-inside:commit_request:8".parse().unwrap();
+//!
 //! // One Query in three waits 50 to 200 ms.
 //! let slow: Rule = "delay:query:50ms-200ms,p=0.33".parse().unwrap();
 //!
@@ -87,7 +93,7 @@
 //!
 //! assert_eq!(lost.name(), Some("lost reply"));
 //! assert!("cut-after:comit".parse::<Rule>().is_err());
-//! # let _ = (cut, slow, sql);
+//! # let _ = (cut, torn, slow, sql);
 //! ```
 
 use std::fmt;
@@ -183,6 +189,9 @@ pub enum SpecError {
     BadEscape(String),
     /// The duration is not `<digits>ms`, `<digits>s` or an ordered range of them.
     BadDuration(String),
+    /// The byte count of `cut-inside` is not a whole number, or does not fit.
+    /// (0 is [`RuleError::CutInsideNeedsBytes`].)
+    BadBytes(String),
     /// Two commas in a row, or a comma at the end.
     EmptyOption,
     /// An option other than `p`, `name` and `conn`.
@@ -206,7 +215,8 @@ impl fmt::Display for SpecError {
             Self::Empty => f.write_str("the rule spec is empty"),
             Self::UnknownAction(a) => write!(
                 f,
-                "unknown action `{a}`; use drop-commit-reply, drop-reply, cut-before, cut-after or delay"
+                "unknown action `{a}`; use drop-commit-reply, drop-reply, cut-before, \
+                 cut-after, cut-inside or delay"
             ),
             Self::Missing { action, what } => write!(f, "`{action}` needs {what}"),
             Self::Unexpected { action, text } => {
@@ -236,6 +246,10 @@ impl fmt::Display for SpecError {
             Self::BadDuration(t) => write!(
                 f,
                 "bad duration `{t}`; use 50ms, 2s or an ordered range such as 50ms-200ms"
+            ),
+            Self::BadBytes(t) => write!(
+                f,
+                "bad byte count `{t}`; use a whole number from 1, such as 5"
             ),
             Self::EmptyOption => {
                 f.write_str("empty option; separate options with single commas, none at the end")
@@ -396,6 +410,15 @@ fn parse_head(head: &str) -> Result<Rule, SpecError> {
         "drop-reply" => simple("drop-reply", rest, Action::DropReply),
         "cut-before" => simple("cut-before", rest, Action::CutBefore),
         "cut-after" => simple("cut-after", rest, Action::CutAfter),
+        "cut-inside" => {
+            let tail = rest.strip_prefix(':').ok_or(NEEDS_TARGET_INSIDE)?;
+            let (target, count) = tail.rsplit_once(':').ok_or(NEEDS_BYTES)?;
+            let matcher = target_matcher(target)?;
+            let bytes = number(count)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| SpecError::BadBytes(count.to_owned()))?;
+            Ok(Rule::new(matcher, Action::CutInside { bytes })?)
+        }
         "delay" => {
             let tail = rest.strip_prefix(':').ok_or(NEEDS_TARGET_DELAY)?;
             let (target, duration) = tail.rsplit_once(':').ok_or(NEEDS_DURATION)?;
@@ -406,6 +429,16 @@ fn parse_head(head: &str) -> Result<Rule, SpecError> {
         other => Err(SpecError::UnknownAction(other.to_owned())),
     }
 }
+
+const NEEDS_TARGET_INSIDE: SpecError = SpecError::Missing {
+    action: "cut-inside",
+    what: "a target after `:`",
+};
+
+const NEEDS_BYTES: SpecError = SpecError::Missing {
+    action: "cut-inside",
+    what: "a byte count after the target, as `:5`",
+};
 
 const NEEDS_TARGET_DELAY: SpecError = SpecError::Missing {
     action: "delay",

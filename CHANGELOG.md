@@ -2,6 +2,14 @@
 
 Versions follow semantic versioning. Dates are ISO dates.
 
+## [Unreleased]
+
+### Added
+
+- `Action::CutInside { bytes }` breaks the connection in the middle of a message: it forwards the first `bytes` bytes of the frame, never the whole frame, then closes both sides. It works in both directions. A COMMIT cut this way never commits; a COMMIT reply cut this way leaves the transaction committed while the client sees a broken connection. 0 bytes is refused with `RuleError::CutInsideNeedsBytes`.
+- The spec grammar and the command line take it as `cut-inside:<target>:<bytes>`, for example `cut-inside:commit_complete:5`; `SpecError::BadBytes` reports a count that is not a whole number.
+- `FaultKind::CutInside { sent }` says how many bytes were sent. On the command line the text event reads `cut_inside after 5 bytes`, and every JSON fault event has a new field `sent_bytes`, `null` for the other faults.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added
