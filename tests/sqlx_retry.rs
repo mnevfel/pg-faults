@@ -2,14 +2,19 @@
 //!
 //! The server commits the transaction and the proxy swallows the reply, so
 //! the application sees a dead connection and cannot tell whether its write
-//! happened. Three small applications meet that failure:
+//! happened. Small applications meet that failure:
 //!
 //! 1. retries the insert as it is, into a table without a unique key: the
 //!    order is stored twice;
 //! 2. retries the insert as it is, into a table with a unique key: the retry
 //!    fails with SQLSTATE 23505 although the order is placed;
 //! 3. sends an idempotency key and lets the server ignore a repeat: the retry
-//!    succeeds and exactly one row exists.
+//!    succeeds and exactly one row exists;
+//! 4. does the same, but the retry carries a different item: the retry succeeds
+//!    as well, and what it asked for is stored nowhere;
+//! 5. reads the stored row back and compares it with what it sent: a repeat
+//!    passes and a different item is noticed. PostgreSQL 19 does this in one
+//!    statement with `ON CONFLICT ... DO SELECT`.
 //!
 //! The proxy applies the fault to the first connection only (`on_connection(1)`),
 //! the way a real network failure strikes once: the retry opens a new
@@ -167,6 +172,18 @@ impl Scenario {
         .await
         .unwrap()
     }
+
+    /// The item the server holds for an order reference, read past the proxy.
+    async fn item_for(&mut self, order_ref: &str) -> String {
+        sqlx::query_scalar(&format!(
+            "SELECT item FROM {} WHERE order_ref = $1",
+            self.table
+        ))
+        .bind(order_ref)
+        .fetch_one(&mut self.direct)
+        .await
+        .unwrap()
+    }
 }
 
 impl Drop for Scenario {
@@ -205,26 +222,77 @@ impl Drop for Scenario {
     }
 }
 
+const ITEM: &str = "espresso machine";
+const DO_NOTHING: &str = "ON CONFLICT (order_ref) DO NOTHING";
+
 /// The application's write: one transaction on a fresh connection.
-/// `on_conflict` is what the statement ends with; it is the only thing the
-/// three applications do differently.
+/// `on_conflict` is what the statement ends with.
 async fn place_order(
     app: &PgConnectOptions,
     table: &str,
     order_ref: &str,
+    item: &str,
     on_conflict: &str,
 ) -> Result<u64, sqlx::Error> {
     let mut conn = PgConnection::connect_with(app).await?;
     let mut tx = conn.begin().await?;
     let inserted = sqlx::query(&format!(
-        "INSERT INTO {table} (order_ref, item) VALUES ($1, 'espresso machine') {on_conflict}"
+        "INSERT INTO {table} (order_ref, item) VALUES ($1, $2) {on_conflict}"
     ))
     .bind(order_ref)
+    .bind(item)
     .execute(&mut *tx)
     .await?
     .rows_affected();
     tx.commit().await?;
     Ok(inserted)
+}
+
+/// How an application learns which item is stored under its order reference.
+#[derive(Clone, Copy)]
+enum ReadBack {
+    /// `ON CONFLICT ... DO NOTHING`, then a `SELECT` in the same transaction.
+    SecondStatement,
+    /// `ON CONFLICT ... DO SELECT ... RETURNING`, PostgreSQL 19 and later.
+    DoSelect,
+}
+
+/// As [`place_order`], and returns the item the server holds for the order
+/// reference, for the application to compare with the one it sent.
+async fn place_order_and_read_back(
+    app: &PgConnectOptions,
+    table: &str,
+    order_ref: &str,
+    item: &str,
+    read_back: ReadBack,
+) -> Result<String, sqlx::Error> {
+    let insert = format!("INSERT INTO {table} (order_ref, item) VALUES ($1, $2)");
+    let mut conn = PgConnection::connect_with(app).await?;
+    let mut tx = conn.begin().await?;
+    let stored = match read_back {
+        ReadBack::SecondStatement => {
+            sqlx::query(&format!("{insert} ON CONFLICT (order_ref) DO NOTHING"))
+                .bind(order_ref)
+                .bind(item)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query_scalar(&format!("SELECT item FROM {table} WHERE order_ref = $1"))
+                .bind(order_ref)
+                .fetch_one(&mut *tx)
+                .await?
+        }
+        ReadBack::DoSelect => {
+            sqlx::query_scalar(&format!(
+                "{insert} ON CONFLICT (order_ref) DO SELECT RETURNING item"
+            ))
+            .bind(order_ref)
+            .bind(item)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
+    tx.commit().await?;
+    Ok(stored)
 }
 
 /// A failure the application treats as "the connection broke, try again":
@@ -239,14 +307,14 @@ async fn naive_retry_stores_the_order_twice() {
         return;
     };
 
-    let first = place_order(&s.app, &s.table, "order-1", "").await;
+    let first = place_order(&s.app, &s.table, "order-1", ITEM, "").await;
     let error = first.expect_err("the COMMIT reply was dropped");
     assert!(is_connection_failure(&error), "{error:?}");
     // The server committed; only the client does not know.
     assert_eq!(s.rows_for("order-1").await, 1);
 
     // The application retries, as retry libraries do for a broken connection.
-    place_order(&s.app, &s.table, "order-1", "")
+    place_order(&s.app, &s.table, "order-1", ITEM, "")
         .await
         .expect("the retry goes through a healthy connection");
     assert_eq!(s.rows_for("order-1").await, 2, "one order, stored twice");
@@ -258,13 +326,13 @@ async fn naive_retry_hits_a_unique_violation_for_an_order_that_exists() {
         return;
     };
 
-    let error = place_order(&s.app, &s.table, "order-1", "")
+    let error = place_order(&s.app, &s.table, "order-1", ITEM, "")
         .await
         .expect_err("the COMMIT reply was dropped");
     assert!(is_connection_failure(&error), "{error:?}");
     assert_eq!(s.rows_for("order-1").await, 1);
 
-    let error = place_order(&s.app, &s.table, "order-1", "")
+    let error = place_order(&s.app, &s.table, "order-1", ITEM, "")
         .await
         .expect_err("the retry collides with the first insert");
     let sqlx::Error::Database(database) = &error else {
@@ -280,9 +348,8 @@ async fn retry_with_an_idempotency_key_is_safe() {
     let Some(mut s) = Scenario::start("key", true).await else {
         return;
     };
-    let idempotent = "ON CONFLICT (order_ref) DO NOTHING";
 
-    let error = place_order(&s.app, &s.table, "order-1", idempotent)
+    let error = place_order(&s.app, &s.table, "order-1", ITEM, DO_NOTHING)
         .await
         .expect_err("the COMMIT reply was dropped");
     assert!(is_connection_failure(&error), "{error:?}");
@@ -290,11 +357,77 @@ async fn retry_with_an_idempotency_key_is_safe() {
 
     // The same retry now succeeds. It inserts nothing: the first attempt
     // already did, and the application can treat the order as placed.
-    let inserted = place_order(&s.app, &s.table, "order-1", idempotent)
+    let inserted = place_order(&s.app, &s.table, "order-1", ITEM, DO_NOTHING)
         .await
         .expect("the retry is accepted");
     assert_eq!(inserted, 0, "the key was already recorded");
     assert_eq!(s.rows_for("order-1").await, 1);
+}
+
+#[tokio::test]
+async fn do_nothing_accepts_a_retry_that_asks_for_something_else() {
+    let Some(mut s) = Scenario::start("other", true).await else {
+        return;
+    };
+
+    let error = place_order(&s.app, &s.table, "order-1", ITEM, DO_NOTHING)
+        .await
+        .expect_err("the COMMIT reply was dropped");
+    assert!(is_connection_failure(&error), "{error:?}");
+
+    // The user changes the order before trying again, and the application
+    // sends the same reference. Nothing tells it that the change is lost.
+    let inserted = place_order(&s.app, &s.table, "order-1", "grinder", DO_NOTHING)
+        .await
+        .expect("the retry is accepted");
+    assert_eq!(inserted, 0, "the same answer as for an exact repeat");
+    assert_eq!(s.rows_for("order-1").await, 1);
+    assert_eq!(s.item_for("order-1").await, ITEM);
+}
+
+/// The lost reply, an exact repeat and a retry with another item, for an
+/// application that compares the stored item with the one it sent.
+async fn reading_back_tells_a_repeat_from_a_change(mut s: Scenario, read_back: ReadBack) {
+    let error = place_order_and_read_back(&s.app, &s.table, "order-1", ITEM, read_back)
+        .await
+        .expect_err("the COMMIT reply was dropped");
+    assert!(is_connection_failure(&error), "{error:?}");
+    assert_eq!(s.rows_for("order-1").await, 1);
+
+    let stored = place_order_and_read_back(&s.app, &s.table, "order-1", ITEM, read_back)
+        .await
+        .expect("the repeat is accepted");
+    assert_eq!(stored, ITEM, "the order is placed as it was sent");
+
+    let stored = place_order_and_read_back(&s.app, &s.table, "order-1", "grinder", read_back)
+        .await
+        .expect("the server accepts the retry; the application has to compare");
+    assert_eq!(stored, ITEM, "not the grinder this retry asked for");
+    assert_eq!(s.rows_for("order-1").await, 1);
+}
+
+#[tokio::test]
+async fn a_second_statement_reads_the_stored_item_back() {
+    let Some(s) = Scenario::start("select", true).await else {
+        return;
+    };
+    reading_back_tells_a_repeat_from_a_change(s, ReadBack::SecondStatement).await;
+}
+
+#[tokio::test]
+async fn do_select_reads_the_stored_item_back_in_one_statement() {
+    let Some(mut s) = Scenario::start("doselect", true).await else {
+        return;
+    };
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&mut s.direct)
+        .await
+        .unwrap();
+    if version < 190_000 {
+        eprintln!("skipped: ON CONFLICT ... DO SELECT needs PostgreSQL 19, this is {version}");
+        return;
+    }
+    reading_back_tells_a_repeat_from_a_change(s, ReadBack::DoSelect).await;
 }
 
 #[tokio::test]

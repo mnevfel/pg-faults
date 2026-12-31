@@ -240,7 +240,7 @@ The target selects the message that runs the statement. For a simple `Query` tha
 
 ## Example: a lost COMMIT, seen from sqlx
 
-`tests/sqlx_retry.rs` runs three small applications against a real server through the proxy. The proxy drops the reply to the COMMIT on the first connection only, so the server commits, the application sees a broken connection, and the retry runs on a healthy one:
+`tests/sqlx_retry.rs` runs small applications against a real server through the proxy. The proxy drops the reply to the COMMIT on the first connection only, so the server commits, the application sees a broken connection, and the retry runs on a healthy one:
 
 ```rust,no_run
 use pg_faults::{Proxy, Rule};
@@ -261,6 +261,11 @@ async fn main() -> std::io::Result<()> {
 | retries the same `INSERT`, no unique key | inserts again | the order is stored twice |
 | retries the same `INSERT`, unique `order_ref` | fails with SQLSTATE 23505 | the user sees a failure for an order that exists |
 | `INSERT ... ON CONFLICT (order_ref) DO NOTHING` | inserts nothing | one row, and the retry is a success |
+| the same `DO NOTHING`, but the retry carries a different item | inserts nothing | the retry is a success too, and the new item is stored nowhere |
+| `DO NOTHING`, then `SELECT` the stored item in the same transaction | reads the first attempt's row | the application compares it with what it sent and notices a different item |
+| `INSERT ... ON CONFLICT (order_ref) DO SELECT RETURNING item` (PostgreSQL 19) | reads the first attempt's row | the same comparison with one statement |
+
+A row count of 0 from `DO NOTHING` says only that the key exists, not that the stored order is the one just sent. If a reference can come back with other contents, compare before reporting success.
 
 A further test runs one `INSERT` three times on one connection. sqlx parses it once and then only binds and executes the cached statement; `Matcher::sql_contains(..).nth(3)` with `Action::CutBefore` still stops the third run, and the table holds two rows.
 
@@ -291,7 +296,7 @@ In every case of the lost reply the first attempt fails with `sqlx::Error::Io` a
 - Seeds are per connection: each connection draws from a generator derived from the seed and the connection's number, the order in which the proxy accepted it. The faults of a run are reproducible when the conversation is.
 - `Event::Closed` is sent by `Proxy::run`; `Proxy::accept_one` returns the same outcome instead. A handler runs on the task of the connection and holds it up while it runs.
 - It is a test tool: no connection pooling, no access control, not meant for production traffic.
-- Tested on Linux in CI and on macOS locally. The tests that need a real server run against PostgreSQL 15, 16, 17 and 18 in CI. The minimum supported Rust version is 1.85, checked in CI.
+- Tested on Linux in CI and on macOS locally. The tests that need a real server run against PostgreSQL 15, 16, 17, 18 and 19 in CI; the `DO SELECT` test is skipped before 19. The minimum supported Rust version is 1.85, checked in CI.
 - `CancelRequest` frames are decoded and forwarded but no test covers a real cancel.
 
 ## Development

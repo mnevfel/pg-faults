@@ -2,6 +2,13 @@
 
 Versions follow semantic versioning. Dates are ISO dates.
 
+## [Unreleased]
+
+### Added
+
+- `tests/sqlx_retry.rs` and the README table cover a retry that reuses its order reference with a different item: `ON CONFLICT ... DO NOTHING` accepts it and the change is lost. Reading the stored row back, with a second statement or with `ON CONFLICT ... DO SELECT` on PostgreSQL 19, lets the application notice.
+- The tests that need a server also run against PostgreSQL 19 in CI.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
