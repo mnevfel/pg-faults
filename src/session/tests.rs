@@ -215,12 +215,26 @@ fn a_dropped_reply_runs_from_the_commit_tag_to_ready_for_query_and_then_cuts() {
 }
 
 #[test]
-fn a_rollback_or_prepared_commit_tag_is_not_a_commit_reply() {
+fn a_rollback_or_prepare_tag_is_not_a_commit_reply() {
     let mut s = session(vec![Rule::drop_commit_reply()]);
-    for text in ["ROLLBACK", "COMMIT PREPARED", "SELECT 1", "commit"] {
+    for text in ["ROLLBACK", "PREPARE TRANSACTION", "SELECT 1", "commit"] {
         let step = s.backend(&tag(text));
         assert!(step.forward && !fired(&step), "{text}");
     }
+}
+
+#[test]
+fn a_commit_prepared_tag_is_a_commit_reply_and_can_be_told_apart() {
+    let mut s = session(vec![Rule::drop_commit_reply()]);
+    let step = s.backend(&tag("COMMIT PREPARED"));
+    assert!(step.swallowed && fired(&step));
+
+    let mut s = session(vec![rule(
+        Matcher::command_complete("COMMIT"),
+        Action::DropReply,
+    )]);
+    assert!(!fired(&s.backend(&tag("COMMIT PREPARED"))));
+    assert!(fired(&s.backend(&tag("COMMIT"))));
 }
 
 #[test]

@@ -70,10 +70,11 @@ Rule specs:
 
   Targets
     frontend, backend      every message from the client, or from the server
-    commit_complete        the server's CommandComplete with tag COMMIT: an
-                           explicit BEGIN..COMMIT only; an autocommit statement
+    commit_complete        the server's CommandComplete with tag COMMIT or
+                           COMMIT PREPARED: explicit only; an autocommit statement
                            needs command_complete=<tag>, e.g. 'INSERT 0 1'
-    commit_request         a client Query or Parse that is a bare COMMIT
+    commit_request         a client Query or Parse that is a bare COMMIT or
+                           COMMIT PREPARED
     command_complete=<tag> a CommandComplete with exactly this tag
     sql_contains=<text>    a client message that runs SQL containing <text>,
                            ignoring ASCII case; plain text, no SQL parsing. That
@@ -294,7 +295,7 @@ pub(crate) fn render(event: &Event, since: Duration, json: bool) -> Option<Strin
                 )
             } else {
                 let what = match (delay, sent) {
-                    (Some(d), _) => format!("delay {d:?}"),
+                    (Some(d), _) => format!("{name} {d:?}"),
                     (_, Some(n)) => format!("{name} after {}", plural(n as u64, "byte")),
                     _ => name.to_owned(),
                 };

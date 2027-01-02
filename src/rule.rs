@@ -13,7 +13,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::commit::is_commit_request;
+use crate::commit::{is_commit_request, is_commit_tag};
 use crate::frame::{BackendMessage, FrontendMessage};
 use crate::message::{BackendKind, FrontendKind};
 use crate::proxy::Direction;
@@ -72,7 +72,9 @@ enum Filter {
     None,
     /// A `CommandComplete` with exactly this tag.
     CommandTag(String),
-    /// A `Query` or `Parse` whose text is a bare COMMIT.
+    /// A `CommandComplete` with tag `COMMIT` or `COMMIT PREPARED`.
+    CommitReply,
+    /// A `Query` or `Parse` whose text is a bare COMMIT or COMMIT PREPARED.
     CommitRequest,
     /// A message that runs SQL whose text contains this text, ASCII case
     /// aside: a `Query`, or the first `Execute` of a portal.
@@ -154,10 +156,14 @@ impl Matcher {
         )
     }
 
-    /// The server's `CommandComplete` with tag `COMMIT`: the answer to an
-    /// explicit COMMIT (or `END`) statement.
+    /// The server's `CommandComplete` with tag `COMMIT` or `COMMIT PREPARED`:
+    /// the answer to an explicit COMMIT (or `END`) statement, or to the second
+    /// phase of a two-phase commit.
     ///
-    /// Only an explicit `BEGIN` ... `COMMIT` is matched. A statement that
+    /// To select only one of the two, use
+    /// [`command_complete`](Self::command_complete) with that tag.
+    ///
+    /// Only an explicit commit is matched. A statement that
     /// commits by itself outside a transaction block (autocommit) is answered
     /// with its own tag, such as `INSERT 0 1`, and never matches; for that use
     /// [`command_complete`](Self::command_complete) with that tag.
@@ -166,13 +172,18 @@ impl Matcher {
     /// transaction (after a `WARNING`), so a match means that the server
     /// answered a COMMIT, and committed something only if a transaction was
     /// open. A COMMIT in an aborted transaction is answered with `ROLLBACK`
-    /// and does not match; neither does `COMMIT PREPARED`.
+    /// and does not match; neither does `PREPARE TRANSACTION`, which
+    /// commits nothing yet.
     pub fn commit_complete() -> Self {
-        Self::command_complete("COMMIT")
+        Self::new(
+            Direction::Backend,
+            Some(MessageKind::Backend(BackendKind::CommandComplete)),
+            Filter::CommitReply,
+        )
     }
 
-    /// A `Query` or `Parse` from the client whose text is a bare COMMIT (see
-    /// [`is_commit_statement`](crate::is_commit_statement)).
+    /// A `Query` or `Parse` from the client whose text is a bare COMMIT or
+    /// COMMIT PREPARED (see [`is_commit_statement`](crate::is_commit_statement)).
     ///
     /// This reads SQL text and fires before the server has seen the COMMIT. In
     /// the extended protocol it selects the `Parse`, not the `Execute`, so a
@@ -330,7 +341,7 @@ impl Matcher {
         match &self.filter {
             Filter::None => true,
             Filter::CommitRequest => is_commit_request(message),
-            Filter::SqlContains(_) | Filter::CommandTag(_) => false,
+            Filter::SqlContains(_) | Filter::CommandTag(_) | Filter::CommitReply => false,
         }
     }
 
@@ -347,6 +358,7 @@ impl Matcher {
         match &self.filter {
             Filter::None => true,
             Filter::CommandTag(tag) => message.command_tag() == Some(tag.as_str()),
+            Filter::CommitReply => message.command_tag().is_some_and(is_commit_tag),
             Filter::CommitRequest | Filter::SqlContains(_) => false,
         }
     }
@@ -500,15 +512,16 @@ impl Rule {
         })
     }
 
-    /// Drops the server's reply to every explicit COMMIT, then cuts the
-    /// connection. With a transaction open it is committed on the server; the
+    /// Drops the server's reply to every explicit COMMIT or COMMIT PREPARED,
+    /// then cuts the connection. The transaction is committed on the server; the
     /// client sees a dead connection and cannot know it.
     ///
-    /// Only an explicit `BEGIN` ... `COMMIT` is matched, not a statement that
-    /// commits by itself (autocommit): for `INSERT` outside a transaction
-    /// block use `Matcher::command_complete("INSERT 0 1")`. A COMMIT with no
-    /// open transaction is matched too, because the server answers it with the
-    /// COMMIT tag; its `WARNING` is delivered, the rest of the reply is not.
+    /// Only an explicit commit is matched, not a statement that commits by
+    /// itself (autocommit): for `INSERT` outside a transaction block use
+    /// `Matcher::command_complete("INSERT 0 1")`. A COMMIT with no open
+    /// transaction is matched too, because the server answers it with the
+    /// COMMIT tag although it commits nothing; its `WARNING` is delivered, the
+    /// rest of the reply is not.
     pub fn drop_commit_reply() -> Self {
         Self::new(Matcher::commit_complete(), Action::DropReply)
             .expect("DropReply on a server message is valid")

@@ -485,6 +485,76 @@ async fn a_lost_commit_reply_in_the_extended_protocol_leaves_the_transaction_com
     );
 }
 
+/// Whether the server allows two-phase commit: `max_prepared_transactions` is 0
+/// by default. CI raises it.
+async fn prepared_transactions_allowed(witness: &mut Client) -> bool {
+    let shown = run(witness, "SHOW max_prepared_transactions").await;
+    let allowed = !shown[1].body().ends_with(b"\0\0\0\x010");
+    if !allowed {
+        eprintln!("skipped: max_prepared_transactions is 0");
+    }
+    allowed
+}
+
+/// Prepares an insert of id 1 under `name`, then sends COMMIT PREPARED through
+/// a proxy with `rule`, which must cut the connection without an answer.
+/// Returns what a retry on a new connection is told. The retry also
+/// commits what the cut left prepared, so it runs before the assertions: a
+/// prepared transaction would keep the table locked.
+async fn retried_commit_prepared(t: &Target, table: &TestTable, rule: Rule) -> Option<String> {
+    let name = format!("{table}_2pc");
+    let commit = format!("COMMIT PREPARED '{name}'");
+    let (mut client, proxy) = connected_with(t, vec![rule]).await;
+    run(&mut client, "BEGIN").await;
+    run(&mut client, &format!("INSERT INTO {table} VALUES (1)")).await;
+    let prepared = run(&mut client, &format!("PREPARE TRANSACTION '{name}'")).await;
+    client.send(&query(&commit)).await;
+    let got = client.read_to_cut().await;
+    let stats = proxy.await.unwrap();
+    let retried = sqlstate(&run(&mut direct(t).await, &commit).await);
+
+    assert_eq!(prepared[0].command_tag(), Some("PREPARE TRANSACTION"));
+    assert!(got.is_empty(), "the client got an answer");
+    let stats = stats.expect("a cut is not an error");
+    assert_eq!((stats.faults, stats.cut), (1, true));
+    retried
+}
+
+#[tokio::test]
+async fn a_lost_commit_prepared_reply_makes_the_retry_fail_although_it_committed() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    if !prepared_transactions_allowed(&mut witness).await {
+        return;
+    }
+    let table = TestTable::create(&t, "lost_2pc", &mut witness).await;
+    let retried = retried_commit_prepared(&t, &table, Rule::drop_commit_reply()).await;
+    // undefined_object: the server no longer knows the name, because the first
+    // COMMIT PREPARED went through. The row is there.
+    assert_eq!(retried.as_deref(), Some("42704"));
+    assert_eq!(
+        insert_one(&mut witness, &table).await.as_deref(),
+        Some("23505")
+    );
+}
+
+#[tokio::test]
+async fn a_commit_prepared_cut_before_it_is_sent_can_be_retried() {
+    let t = target_or_skip!();
+    let mut witness = direct(&t).await;
+    if !prepared_transactions_allowed(&mut witness).await {
+        return;
+    }
+    let table = TestTable::create(&t, "cut_2pc", &mut witness).await;
+    let rule = Rule::new(Matcher::commit_request(), Action::CutBefore).unwrap();
+    // The prepared transaction outlives the connection, unlike an open one.
+    assert_eq!(retried_commit_prepared(&t, &table, rule).await, None);
+    assert_eq!(
+        insert_one(&mut witness, &table).await.as_deref(),
+        Some("23505")
+    );
+}
+
 #[tokio::test]
 async fn a_commit_cut_before_it_is_sent_is_rolled_back() {
     let t = target_or_skip!();

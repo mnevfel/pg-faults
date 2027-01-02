@@ -144,9 +144,9 @@ async fn main() -> std::io::Result<()> {
 | --- | --- |
 | `Matcher::frontend(kind)`, `Matcher::backend(kind)` | messages of one kind from the client, or from the server |
 | `Matcher::any(direction)` | every regular message in one direction |
-| `Matcher::commit_complete()` | the server's `CommandComplete` with tag `COMMIT`: the answer to an explicit `COMMIT`. With a transaction open the server committed; with none open it sends a `WARNING`, commits nothing and still sends the tag. An autocommit statement outside `BEGIN` does not match |
+| `Matcher::commit_complete()` | the server's `CommandComplete` with tag `COMMIT` or `COMMIT PREPARED`: the answer to an explicit commit. For a plain `COMMIT` with a transaction open the server committed; with none open it sends a `WARNING`, commits nothing and still sends the tag. An autocommit statement outside `BEGIN` does not match |
 | `Matcher::command_complete(tag)` | a `CommandComplete` with exactly this tag, for example `INSERT 0 1` for an autocommit `INSERT` |
-| `Matcher::commit_request()` | a `Query` or `Parse` whose text is a bare COMMIT, before the server has seen it |
+| `Matcher::commit_request()` | a `Query` or `Parse` whose text is a bare `COMMIT` or `COMMIT PREPARED 'name'`, before the server has seen it |
 | `Matcher::sql_contains(text)` | a message that runs SQL containing `text`, ignoring ASCII case, before the server runs it: a simple `Query`, or the `Execute` of a prepared statement, however long ago it was parsed. One run counts once; `Parse` and `Bind` are not selected. Plain substring, no SQL parsing (see Limits) |
 
 ```rust
@@ -177,6 +177,17 @@ Narrow a matcher with `.nth(n)` (only the n-th selected message of a connection,
 Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Proxy::events`) as `Event::Connected`, `Event::Fault` and, from `Proxy::run`, `Event::Closed` with the outcome of the connection, so a connection that fails is reported. A transient accept error (no free file descriptors, a client that reset before it was accepted) is reported as `Event::AcceptFailed` and `Proxy::run` waits 50 ms, doubling to at most 1 s, and accepts again; other accept errors end `run`. `Proxy::seed()` returns the seed in use, taken from the clock when none was set; log it to repeat a run.
 
 ## Command line
+### Two-phase commit
+
+`COMMIT PREPARED` has its own ambiguous reply, and it looks different from that of a plain `COMMIT`. `tests/postgres.rs` runs both cases:
+
+| The connection is lost | What a retry of `COMMIT PREPARED` gets | Why |
+| --- | --- | --- |
+| before the server gets it (`cut-before:commit_request`) | success | the prepared transaction outlives the connection |
+| after the server committed (`drop-commit-reply`) | SQLSTATE 42704, the name does not exist | the first attempt committed and the name is gone |
+
+So a coordinator that retries must not read 42704 as a failed commit by itself: the name is unknown after a commit, and equally after a `ROLLBACK PREPARED` or if it never existed.
+
 
 The `pg-faults` binary is the same proxy with rules given as text. It parses its arguments by hand, so the crate depends on `bytes` and `tokio` only.
 
@@ -276,9 +287,9 @@ In every case of the lost reply the first attempt fails with `sqlx::Error::Io` a
 - Plain TCP only. `SSLRequest` and `GSSENCRequest` are answered with `N`, so a client that requires TLS (`sslmode=require` or stricter) cannot connect through the proxy. Use `sslmode=disable` or `prefer`. This holds for the command line as well.
 - Protocol 3 only. A startup message for another major version ends the connection with an error.
 - The default length limit for a frame is 16 MiB (PostgreSQL allows 1 GiB). A larger frame ends the connection; raise the limit with `with_max_frame_len`.
-- Only an explicit `BEGIN` ... `COMMIT` is matched by `Matcher::commit_complete()` and `Rule::drop_commit_reply()`. A statement that commits by itself outside a transaction block (autocommit) is answered with its own tag, so it never matches: to lose the reply of an autocommit `INSERT`, use `Matcher::command_complete("INSERT 0 1")` (spec: `command_complete=INSERT 0 1`).
+- Only an explicit `COMMIT` or `COMMIT PREPARED` is matched by `Matcher::commit_complete()` and `Rule::drop_commit_reply()`; to tell the two apart use `Matcher::command_complete` with the tag you mean. A statement that commits by itself outside a transaction block (autocommit) is answered with its own tag, so it never matches: to lose the reply of an autocommit `INSERT`, use `Matcher::command_complete("INSERT 0 1")` (spec: `command_complete=INSERT 0 1`).
 - The server answers a `COMMIT` with no open transaction with a `WARNING` (SQLSTATE 25P01) and the same `COMMIT` tag, and commits nothing. `commit_complete` and `CommitWatcher` match that reply too: a match shows that the server answered a COMMIT, not that something was committed. The `WARNING` comes before the `CommandComplete`, so a drop rule delivers it and swallows the rest. The client-side `commit_request` matches the statement before the server has answered, with or without an open transaction.
-- COMMIT recognition on the client side reads SQL text. It does not see a COMMIT inside a multi-statement string, behind SQL comments, or `COMMIT PREPARED`. The server-side `CommitWatcher` has no such blind spot but sees a COMMIT only after the server has answered.
+- COMMIT recognition on the client side reads SQL text. It does not see a COMMIT inside a multi-statement string or behind SQL comments, nor a `COMMIT PREPARED` whose name is not a plain `'...'` literal. The server-side `CommitWatcher` has no such blind spot but sees a COMMIT only after the server has answered.
 - `Matcher::sql_contains` (spec: `sql_contains=`) learns a prepared statement's text from the `Parse` the proxy forwards. These runs pass unseen: a statement made with SQL `PREPARE`, however it is run (`EXECUTE name` holds only the name, and the proxy sees no `Parse` for a `Bind` of it; the `Query` with `PREPARE name AS ...` holds the text and is selected although it runs nothing), statements run inside functions and triggers, `FunctionCall` messages and `COPY` data, which carry no SQL text, and statements prepared before the proxy saw them (not possible with a direct client, possible behind a connection pooler).
 - `DEALLOCATE ALL` and `DISCARD ALL` are followed however they are sent, `DEALLOCATE <name>` only when it is the whole text of a simple `Query`. A statement dropped in another way stays remembered until its name is parsed again, so an `Execute` that the server refuses can still be counted, and if SQL `PREPARE` then makes a new statement with that name, its runs are matched against the old text.
 - A message counts when the client sends it. A `Query` or `Execute` that the server then rejects, or skips because of an earlier error in the same pipeline, has been counted already.
@@ -316,5 +327,7 @@ The sqlx tests create tables named `pg_faults_retry_*` and the wire tests tables
 See [CONTRIBUTING.md](https://github.com/mnevfel/pg-faults/blob/main/CONTRIBUTING.md) before opening a pull request.
 
 ## License
+The two tests of `COMMIT PREPARED` also need `max_prepared_transactions` above 0 on the server (the default is 0) and are skipped otherwise; CI sets it.
+
 
 MIT. See [LICENSE](https://github.com/mnevfel/pg-faults/blob/main/LICENSE).

@@ -35,6 +35,12 @@ fn commit_statements_are_recognised() {
         "COMMIT WORK AND CHAIN",
         "COMMIT\n",
         "COMMIT\tTRANSACTION\n;",
+        "COMMIT PREPARED 'x'",
+        "commit prepared 'order-7';",
+        "COMMIT\n  PREPARED\t'x' ;",
+        "COMMIT PREPARED'x'",
+        "COMMIT PREPARED 'it''s; a b'",
+        "COMMIT PREPARED 'é'",
     ] {
         assert!(is_commit_statement(sql), "{sql:?}");
     }
@@ -48,8 +54,22 @@ fn other_statements_are_not_commits() {
         "SELECT 1",
         "BEGIN",
         "ROLLBACK",
-        "COMMIT PREPARED 'x'",
         "PREPARE TRANSACTION 'x'",
+        "ROLLBACK PREPARED 'x'",
+        "COMMIT PREPARED",
+        "COMMIT PREPARED x",
+        "COMMIT PREPARED '",
+        "COMMIT PREPARED 'x",
+        "COMMIT PREPARED 'x''",
+        "COMMIT PREPARED 'x' 'y'",
+        "COMMIT PREPARED 'x'; COMMIT PREPARED 'y'",
+        "COMMIT PREPARED 'x' -- c",
+        "COMMIT PREPARED E'x'",
+        "COMMIT PREPARED $$x$$",
+        "COMMITPREPARED 'x'",
+        "COMMIT WORK PREPARED 'x'",
+        "END PREPARED 'x'",
+        "COMMIé",
         "COMMITS",
         "COMMIT AND",
         "COMMIT WORK TRANSACTION",
@@ -75,6 +95,7 @@ fn statements_are_found_in_query_and_parse_messages() {
     d.push(&encode_message(b'Q', b"SELECT 1\0"));
     d.push(&encode_message(b'P', b"\0commit\0\0\0"));
     d.push(&encode_message(b'P', b"\0SELECT 1\0\0\0"));
+    d.push(&encode_message(b'Q', b"COMMIT PREPARED 'x'\0"));
     d.push(&encode_message(b'S', b""));
     let mut found = Vec::new();
     while let Some(f) = d.next_frame().unwrap() {
@@ -82,15 +103,18 @@ fn statements_are_found_in_query_and_parse_messages() {
             found.push(is_commit_request(&m));
         }
     }
-    assert_eq!(found, [true, false, true, false, false]);
+    assert_eq!(found, [true, false, true, false, true, false]);
 }
 
 #[test]
 fn only_a_commit_tag_counts() {
     assert!(is_commit_tag("COMMIT"));
+    assert!(is_commit_tag("COMMIT PREPARED"));
     for tag in [
         "ROLLBACK",
-        "COMMIT PREPARED",
+        "ROLLBACK PREPARED",
+        "PREPARE TRANSACTION",
+        "commit prepared",
         "commit",
         "INSERT 0 1",
         "BEGIN",
@@ -115,6 +139,25 @@ fn reply_is_command_complete_then_the_next_ready_for_query() {
             Some(CommitReply::ReadyForQuery),
             None,
             None
+        ]
+    );
+}
+
+#[test]
+fn the_reply_to_a_commit_prepared_is_a_commit_reply() {
+    let got = observe_all(&[
+        (b'C', b"PREPARE TRANSACTION\0"),
+        (b'Z', b"I"),
+        (b'C', b"COMMIT PREPARED\0"),
+        (b'Z', b"I"),
+    ]);
+    assert_eq!(
+        got,
+        [
+            None,
+            None,
+            Some(CommitReply::CommandComplete),
+            Some(CommitReply::ReadyForQuery)
         ]
     );
 }

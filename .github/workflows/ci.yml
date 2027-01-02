@@ -74,4 +74,15 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: Allow prepared transactions
+        run: |
+          docker exec "$SERVER" psql -U postgres -c "ALTER SYSTEM SET max_prepared_transactions = 10"
+          docker restart "$SERVER"
+          for _ in $(seq 30); do
+            docker exec "$SERVER" pg_isready -h 127.0.0.1 -U postgres && break
+            sleep 1
+          done
+          test "$(docker exec "$SERVER" psql -U postgres -Atc "SHOW max_prepared_transactions")" = 10
+        env:
+          SERVER: ${{ job.services.postgres.id }}
       - run: cargo test --locked --test postgres --test sqlx_retry -- --nocapture
