@@ -4,10 +4,18 @@ Versions follow semantic versioning. Dates are ISO dates.
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-02
+
 ### Added
 
+- `Action::DelayOneWay` (`Action::delay_one_way`, `Action::delay_one_way_between`) holds a message back, and what follows it in the same direction, while the other direction goes on. `Action::Delay` still holds both. The spec grammar and the command line take it as `delay-one-way:<target>:<time>`; the event is `FaultKind::DelayOneWay`, `delay_one_way` in the output.
+- Tests against a real server show what a retry of `COMMIT PREPARED` gets when the first attempt was lost before the server saw it (success) and after it committed (SQLSTATE 42704).
 - `tests/sqlx_retry.rs` and the README table cover a retry that reuses its order reference with a different item: `ON CONFLICT ... DO NOTHING` accepts it and the change is lost. Reading the stored row back, with a second statement or with `ON CONFLICT ... DO SELECT` on PostgreSQL 19, lets the application notice.
 - The tests that need a server also run against PostgreSQL 19 in CI.
+
+### Changed
+
+- `COMMIT PREPARED` counts as a commit: `Matcher::commit_complete`, `Rule::drop_commit_reply` and `CommitWatcher` select its reply, `Matcher::commit_request`, `is_commit_statement` and `is_commit_tag` recognise it. On a connection that uses both, it takes part in `.nth` and `.from`. To select plain `COMMIT` replies only, as before, use `Matcher::command_complete("COMMIT")`.
 
 ## [0.3.0] - 2026-12-29
 
