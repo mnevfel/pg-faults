@@ -284,6 +284,26 @@ fn a_fixed_delay_is_reported_and_forwards() {
     );
 }
 
+#[test]
+fn a_one_way_delay_says_so_and_draws_like_a_delay() {
+    let (min, max) = (Duration::from_millis(10), Duration::from_millis(500));
+    let waits = |action| {
+        let matcher = Matcher::frontend(FrontendKind::Query);
+        let mut s = session_seeded(vec![rule(matcher, action)], 5, 1);
+        (0..5)
+            .map(|_| s.frontend(&query("q")))
+            .map(|step| (step.one_way, step.delay.unwrap(), step.fault.unwrap().fault))
+            .collect::<Vec<_>>()
+    };
+    let one_way = waits(Action::delay_one_way_between(min, max));
+    let both = waits(Action::delay_between(min, max));
+    for (a, b) in one_way.iter().zip(&both) {
+        assert!(a.0 && !b.0);
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, FaultKind::DelayOneWay(a.1));
+    }
+}
+
 fn jitter_delays(seed: u64, connection: u64) -> Vec<Duration> {
     let mut s = session_seeded(
         vec![rule(

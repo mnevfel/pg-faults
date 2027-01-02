@@ -129,6 +129,38 @@ fn a_cut_inside_needs_a_target_and_a_count_from_1() {
 }
 
 #[test]
+fn a_one_way_delay_is_read_like_a_delay() {
+    assert_eq!(
+        ok("delay-one-way:backend:50ms"),
+        Rule::new(
+            Matcher::any(Direction::Backend),
+            Action::delay_one_way(Duration::from_millis(50))
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        ok("delay-one-way:query@2:50ms-1s").action(),
+        Action::delay_one_way_between(Duration::from_millis(50), Duration::from_secs(1))
+    );
+    for spec in ["delay-one-way", "delay-one-way:query"] {
+        assert!(
+            matches!(
+                err(spec),
+                SpecError::Missing {
+                    action: "delay-one-way",
+                    ..
+                }
+            ),
+            "{spec}"
+        );
+    }
+    assert!(matches!(
+        err("delay-one-way:query:5"),
+        SpecError::BadDuration(_)
+    ));
+}
+
+#[test]
 fn delays_are_fixed_or_a_range() {
     assert_eq!(
         ok("delay:frontend:50ms"),

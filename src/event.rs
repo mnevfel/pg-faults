@@ -18,6 +18,9 @@ use crate::rule::MessageKind;
 pub enum FaultKind {
     /// The message was held back for this long before it was forwarded.
     Delay(Duration),
+    /// The message, and the messages behind it in the same direction, were held
+    /// back for this long; the other direction went on.
+    DelayOneWay(Duration),
     /// The connection was closed without forwarding the message.
     CutBefore,
     /// The message was forwarded and the connection was closed after it.

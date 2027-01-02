@@ -171,12 +171,12 @@ Narrow a matcher with `.nth(n)` (only the n-th selected message of a connection,
 | `Action::CutBefore` | closes the connection without forwarding the message: on a COMMIT, the server never gets it and rolls the transaction back |
 | `Action::CutInside { bytes }` | forwards the first `bytes` bytes of the message (type byte and length included, from 1, never the whole message), then closes the connection: the receiver gets a partial message and then the end of the stream. A COMMIT cut this way never commits; the server's reply to it cut this way leaves the transaction committed. |
 | `Action::delay(d)`, `Action::delay_between(min, max)` | holds the message back before forwarding it. **It holds the other direction too**: see Limits. |
+| `Action::delay_one_way(d)`, `Action::delay_one_way_between(min, max)` | holds the message back, and what follows it in the same direction, while the other direction goes on. With a held server message the client can still send and the server still receives, as long as it fits the socket buffers: see Limits. |
 
 `Rule::drop_commit_reply()` and `Rule::cut_after(direction, n)` are shortcuts. `.with_probability(p)` makes a rule apply to a selected message only with probability `p`, drawn from the seed. `.on_connection(n)` limits a rule to the n-th connection the proxy accepted, so the connection a client opens after the fault is left alone. `.named(..)` puts a name into the fault events.
 
 Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Proxy::events`) as `Event::Connected`, `Event::Fault` and, from `Proxy::run`, `Event::Closed` with the outcome of the connection, so a connection that fails is reported. A transient accept error (no free file descriptors, a client that reset before it was accepted) is reported as `Event::AcceptFailed` and `Proxy::run` waits 50 ms, doubling to at most 1 s, and accepts again; other accept errors end `run`. `Proxy::seed()` returns the seed in use, taken from the clock when none was set; log it to repeat a run.
 
-## Command line
 ### Two-phase commit
 
 `COMMIT PREPARED` has its own ambiguous reply, and it looks different from that of a plain `COMMIT`. `tests/postgres.rs` runs both cases:
@@ -188,6 +188,7 @@ Faults are reported to a handler (`Proxy::with_event_handler`) or a channel (`Pr
 
 So a coordinator that retries must not read 42704 as a failed commit by itself: the name is unknown after a commit, and equally after a `ROLLBACK PREPARED` or if it never existed.
 
+## Command line
 
 The `pg-faults` binary is the same proxy with rules given as text. It parses its arguments by hand, so the crate depends on `bytes` and `tokio` only.
 
@@ -210,7 +211,7 @@ The proxy answers `SSLRequest` and `GSSENCRequest` with `N`, so `sslmode=require
 
 Events go to stderr, one line each (see the Quick start for a sample). A failed accept that will be retried is reported as well.
 
-With `--json` the same fault is `{"event":"fault","t_ms":1,"connection":1,"rule":0,"name":"lost reply","direction":"backend","message":"CommandComplete","occurrence":1,"fault":"drop_reply","delay_us":null,"sent_bytes":null}`. `delay_us` is set for a delay, `sent_bytes` for a `cut_inside`. The other events are `listening`, `connected` and `closed`. `t_ms` counts from the start of the process.
+With `--json` the same fault is `{"event":"fault","t_ms":1,"connection":1,"rule":0,"name":"lost reply","direction":"backend","message":"CommandComplete","occurrence":1,"fault":"drop_reply","delay_us":null,"sent_bytes":null}`. `delay_us` is set for `delay` and `delay_one_way`, `sent_bytes` for a `cut_inside`. The other events are `listening`, `connected` and `closed`. `t_ms` counts from the start of the process.
 
 ### Rule specs
 
@@ -223,6 +224,7 @@ cut-before:<target>
 cut-after:<target>
 cut-inside:<target>:<bytes>    bytes of the message to send first, from 1
 delay:<target>:<time>          time is 50ms, 2s or a range such as 50ms-200ms
+delay-one-way:<target>:<time>  the same, but the other direction goes on
 ```
 
 A target is `frontend` or `backend` (every message in that direction), `commit_complete`, `commit_request`, `command_complete=<tag>`, `sql_contains=<text>`, or a message kind in snake case such as `query`, `parse`, `ready_for_query` or `error_response`. Kinds that exist in both directions are written `frontend.copy_data` and `backend.copy_data`. A target may end in `@N` (the N-th such message of a connection, from 1) or `@N+` (the N-th and every later one). Options are `p=<0 to 1>`, `name=<text>` and `conn=<n>`, the last one limiting the rule to the n-th connection the proxy accepts. That matters for retries: without `conn=1`, the connection a client opens after the fault is faulted again.
@@ -234,6 +236,8 @@ A target is `frontend` or `backend` (every message in that direction), `commit_c
 | `cut-before:commit_request` | the COMMIT never reaches the server, which rolls the transaction back |
 | `cut-inside:commit_complete:5` | the server committed; the client gets the type byte and the length of the reply, then the connection is cut |
 | `delay:query:50ms-200ms,p=0.3` | about 3 in 10 `Query` messages wait 50 to 200 ms |
+| `delay-one-way:commit_complete:2s` | the reply to each COMMIT arrives 2 seconds late; what the client sends meanwhile does not wait for it (see Limits) |
+| `drop-reply:command_complete=PREPARE TRANSACTION` | the transaction is prepared and waits on the server; the client never hears it |
 | `cut-before:sql_contains=INSERT INTO orders@2` | the second run of SQL that contains `INSERT INTO orders` (in any letter case), as a `Query` or a prepared statement, never happens |
 
 `sql_contains=` takes the text up to the first `@` that is not escaped, or to the end of the target. Spaces, `=`, `:` and `-` are kept as written. Three characters need a backslash because they end a part of the spec: `\,` for a comma (a comma separates options), `\@` for an at sign (it starts the occurrence) and `\\` for a backslash. Any other backslash in the text is an error, and the text cannot be empty. Quote the whole spec in a shell:
@@ -299,7 +303,9 @@ In every case of the lost reply the first attempt fails with `sqlx::Error::Io` a
 - The text match is a substring test, not SQL parsing. It ignores ASCII case only (a quoted identifier, which PostgreSQL treats as case sensitive, matches in any case), does not normalise whitespace (`INSERT  INTO` with two spaces is not `INSERT INTO`), looks inside string literals and comments, does not look at parameter values, and matches a multi-statement `Query` when any statement contains the text. SQL that is not valid UTF-8 is never matched.
 - `Matcher::commit_request` reads `Query` and `Parse` only: a `COMMIT` that a client prepared once and runs again is not seen. The server-side `commit_complete` sees its reply.
 - Authentication is passed through untouched. The tests use a server that trusts the user (no password).
-- A delay holds the whole connection. Both directions are served by one task, so while the proxy waits to forward a message nothing moves the other way either: replies already waiting at the proxy are held up as well. It models a stalled link, not a slow one-way path. Delays need a tokio runtime with the time driver enabled (`#[tokio::main]` has it; a hand-built runtime needs `enable_time` or `enable_all`).
+- `Action::Delay` holds the whole connection. Both directions are served by one task, so while the proxy waits to forward a message nothing moves the other way either: replies already waiting at the proxy are held up as well. It models a stalled link; for a path that is slow one way use `Action::DelayOneWay`. Delays need a tokio runtime with the time driver enabled (`#[tokio::main]` has it; a hand-built runtime needs `enable_time` or `enable_all`).
+- `Action::DelayOneWay` stops reading the held direction: rules see what comes behind the held message only after the wait, and while a client message is held, a client that hangs up is noticed only then. The held message is not delivered if the connection ends first: by a cut on the other direction, because the server closed it, or because a reply could not be written to a client that has gone. A rule that selects every message waits for each one in turn.
+- Each connection is read and written by one task, so a write that cannot complete stops both directions, and with them the end of a one-way delay. A client that pipelines more than the socket buffers hold while the server is still sending a large answer can hang the connection, even without any rule.
 - Rules see regular messages only. The startup-phase frames (`StartupMessage`, `SSLRequest`, `GSSENCRequest`, `CancelRequest`) are not matched and not counted.
 - `Action::DropReply` swallows up to the next `ReadyForQuery`. If the client never sends the message that makes the server send one (a `Sync` after `Execute`, or the next `Query`), the connection stays swallowed until the client gives up. Messages the client sends in the meantime are still forwarded to the server.
 - A cut, by any rule, closes both sockets without a goodbye: the client sees the end of the stream, the server sees the connection die without a `Terminate`. On each side the proxy first ends its stream, then reads and discards what that side had already sent (up to 16 MiB), because closing with unread bytes would reset the connection and could lose what was forwarded before the cut. It does not wait for more: a side that sends something after that still gets a reset, and a reset can discard bytes it has not read yet.
@@ -322,12 +328,12 @@ The tests in `tests/postgres.rs` and `tests/sqlx_retry.rs` need a server and run
 PG_FAULTS_TEST_URL=postgres://postgres@127.0.0.1:5432/postgres cargo test --test postgres --test sqlx_retry
 ```
 
+The two tests of `COMMIT PREPARED` also need `max_prepared_transactions` above 0 on the server (the default is 0) and are skipped otherwise; CI sets it.
+
 The sqlx tests create tables named `pg_faults_retry_*` and the wire tests tables named `pg_faults_wire_*`; both drop them when a test ends, also when it fails. A run that is killed cannot clean up; the next run drops such tables once they are over an hour old.
 
 See [CONTRIBUTING.md](https://github.com/mnevfel/pg-faults/blob/main/CONTRIBUTING.md) before opening a pull request.
 
 ## License
-The two tests of `COMMIT PREPARED` also need `max_prepared_transactions` above 0 on the server (the default is 0) and are skipped otherwise; CI sets it.
-
 
 MIT. See [LICENSE](https://github.com/mnevfel/pg-faults/blob/main/LICENSE).

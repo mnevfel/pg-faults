@@ -23,6 +23,8 @@ pub(crate) struct Step {
     pub swallowed: bool,
     /// Wait this long before sending it.
     pub delay: Option<Duration>,
+    /// The delay holds only the direction of this message.
+    pub one_way: bool,
     /// Close the connection once the message has been dealt with.
     pub cut: bool,
     /// The fault to report, if a rule fired.
@@ -134,13 +136,15 @@ impl Session {
             fired = true;
             let fault = match rule.action() {
                 Action::Delay { min, max } => {
-                    let wait = if min >= max {
-                        min
-                    } else {
-                        Duration::from_nanos(self.rng.range_inclusive(nanos(min), nanos(max)))
-                    };
+                    let wait = pick(&mut self.rng, min, max);
                     step.delay = Some(wait);
                     FaultKind::Delay(wait)
+                }
+                Action::DelayOneWay { min, max } => {
+                    let wait = pick(&mut self.rng, min, max);
+                    step.delay = Some(wait);
+                    step.one_way = true;
+                    FaultKind::DelayOneWay(wait)
                 }
                 Action::CutBefore => {
                     step.forward = false;
@@ -175,6 +179,15 @@ impl Session {
             });
         }
         step
+    }
+}
+
+/// A wait from `min..=max`; `min`, with nothing drawn, when `max` is not larger.
+fn pick(rng: &mut Rng, min: Duration, max: Duration) -> Duration {
+    if min >= max {
+        min
+    } else {
+        Duration::from_nanos(rng.range_inclusive(nanos(min), nanos(max)))
     }
 }
 

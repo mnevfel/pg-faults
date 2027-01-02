@@ -374,11 +374,34 @@ pub enum Action {
     /// while it waits nothing moves in either direction: a delay on a client
     /// message also holds up replies that are already waiting at the proxy,
     /// and the other way round. It models a stalled link, not a slow one-way
-    /// path. The wait is `min` or, when `max` is larger, a value in
-    /// `min..=max` picked from the seeded generator. It needs a tokio runtime
-    /// with the time driver enabled (`#[tokio::main]` and `#[tokio::test]` have
-    /// it; a hand-built runtime needs `enable_time` or `enable_all`).
+    /// path; for that use [`DelayOneWay`](Self::DelayOneWay). The wait is `min`
+    /// or, when `max` is larger, a value in `min..=max` picked from the seeded
+    /// generator. It needs a tokio runtime with the time driver enabled
+    /// (`#[tokio::main]` and `#[tokio::test]` have it; a hand-built runtime
+    /// needs `enable_time` or `enable_all`).
     Delay {
+        /// The shortest wait.
+        min: Duration,
+        /// The longest wait.
+        max: Duration,
+    },
+    /// Holds the message back before forwarding it, and with it every later
+    /// message of the same direction, while the other direction goes on.
+    ///
+    /// It models a path that is slow one way: with a server message held back,
+    /// the client can still send, and the server still receives it, as long as
+    /// what is sent fits the socket buffers (see Limits in the README). Messages
+    /// of one direction never overtake each other. What the held direction sends
+    /// meanwhile is not read, so its rules see those messages only after the
+    /// wait, and the wait starts again for each message the rule applies to.
+    ///
+    /// If the connection ends during the wait, the held message is not
+    /// delivered: by a cut on the other direction, because the server closed it,
+    /// or because a reply could not be written to a client that has gone. The
+    /// wait is chosen as for [`Delay`](Self::Delay) and needs the same tokio
+    /// time driver. A [`Delay`](Self::Delay) on the other direction stops this
+    /// direction too, so the message can then be late by more than its own wait.
+    DelayOneWay {
         /// The shortest wait.
         min: Duration,
         /// The longest wait.
@@ -435,6 +458,26 @@ impl Action {
     pub fn delay_between(min: Duration, max: Duration) -> Self {
         assert!(min <= max, "the shortest delay is longer than the longest");
         Self::Delay { min, max }
+    }
+
+    /// A fixed delay of one direction only, see
+    /// [`DelayOneWay`](Self::DelayOneWay).
+    pub fn delay_one_way(duration: Duration) -> Self {
+        Self::DelayOneWay {
+            min: duration,
+            max: duration,
+        }
+    }
+
+    /// A delay of one direction only, picked from `min..=max` for each message,
+    /// from the seeded generator.
+    ///
+    /// # Panics
+    ///
+    /// If `min` is longer than `max`.
+    pub fn delay_one_way_between(min: Duration, max: Duration) -> Self {
+        assert!(min <= max, "the shortest delay is longer than the longest");
+        Self::DelayOneWay { min, max }
     }
 }
 

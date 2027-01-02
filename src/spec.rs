@@ -11,6 +11,7 @@
 //!          | "cut-after:"  target
 //!          | "cut-inside:" target ":" bytes
 //!          | "delay:" target ":" duration
+//!          | "delay-one-way:" target ":" duration
 //! target   = selector [ occ ]
 //! selector = ... | "sql_contains=" TEXT     see Targets; TEXT escapes \\ \, \@
 //! occ      = "@" N          the N-th selected message of a connection
@@ -36,6 +37,7 @@
 //! | `cut-after:T` | forwards T, then closes the connection | [`Action::CutAfter`] |
 //! | `cut-inside:T:N` | forwards the first N bytes of T, never all of it, then closes the connection | [`Action::CutInside`] |
 //! | `delay:T:D` | holds T back for D before forwarding it (and the other direction with it) | [`Action::Delay`] |
+//! | `delay-one-way:T:D` | holds T back for D, and what follows it in the same direction; the other direction goes on | [`Action::DelayOneWay`] |
 //!
 //! # Targets
 //!
@@ -216,7 +218,7 @@ impl fmt::Display for SpecError {
             Self::UnknownAction(a) => write!(
                 f,
                 "unknown action `{a}`; use drop-commit-reply, drop-reply, cut-before, \
-                 cut-after, cut-inside or delay"
+                 cut-after, cut-inside, delay or delay-one-way"
             ),
             Self::Missing { action, what } => write!(f, "`{action}` needs {what}"),
             Self::Unexpected { action, text } => {
@@ -420,11 +422,12 @@ fn parse_head(head: &str) -> Result<Rule, SpecError> {
             Ok(Rule::new(matcher, Action::CutInside { bytes })?)
         }
         "delay" => {
-            let tail = rest.strip_prefix(':').ok_or(NEEDS_TARGET_DELAY)?;
-            let (target, duration) = tail.rsplit_once(':').ok_or(NEEDS_DURATION)?;
-            let matcher = target_matcher(target)?;
-            let (min, max) = parse_duration(duration)?;
+            let (matcher, min, max) = delayed("delay", rest)?;
             Ok(Rule::new(matcher, Action::Delay { min, max })?)
+        }
+        "delay-one-way" => {
+            let (matcher, min, max) = delayed("delay-one-way", rest)?;
+            Ok(Rule::new(matcher, Action::DelayOneWay { min, max })?)
         }
         other => Err(SpecError::UnknownAction(other.to_owned())),
     }
@@ -440,15 +443,19 @@ const NEEDS_BYTES: SpecError = SpecError::Missing {
     what: "a byte count after the target, as `:5`",
 };
 
-const NEEDS_TARGET_DELAY: SpecError = SpecError::Missing {
-    action: "delay",
-    what: "a target after `:`",
-};
-
-const NEEDS_DURATION: SpecError = SpecError::Missing {
-    action: "delay",
-    what: "a duration after the target, as `:50ms` or `:50ms-200ms`",
-};
+/// The target and the wait of a delay.
+fn delayed(action: &'static str, rest: &str) -> Result<(Matcher, Duration, Duration), SpecError> {
+    let missing = |what| SpecError::Missing { action, what };
+    let tail = rest
+        .strip_prefix(':')
+        .ok_or(missing("a target after `:`"))?;
+    let (target, duration) = tail.rsplit_once(':').ok_or(missing(
+        "a duration after the target, as `:50ms` or `:50ms-200ms`",
+    ))?;
+    let matcher = target_matcher(target)?;
+    let (min, max) = parse_duration(duration)?;
+    Ok((matcher, min, max))
+}
 
 fn simple(action: &'static str, rest: &str, what: Action) -> Result<Rule, SpecError> {
     let target = rest.strip_prefix(':').ok_or(SpecError::Missing {

@@ -67,6 +67,8 @@ Rule specs:
                            length included; the last byte is never sent
     delay:<target>:<time>  hold the message back; <time> is 50ms, 2s or a range
                            such as 50ms-200ms. The other direction waits too
+    delay-one-way:<target>:<time>
+                           the same, but the other direction goes on
 
   Targets
     frontend, backend      every message from the client, or from the server
@@ -248,6 +250,7 @@ fn message_parts(kind: MessageKind) -> (&'static str, String) {
 fn fault_name(fault: FaultKind) -> &'static str {
     match fault {
         FaultKind::Delay(_) => "delay",
+        FaultKind::DelayOneWay(_) => "delay_one_way",
         FaultKind::CutBefore => "cut_before",
         FaultKind::CutAfter => "cut_after",
         FaultKind::CutInside { .. } => "cut_inside",
@@ -275,7 +278,7 @@ pub(crate) fn render(event: &Event, since: Duration, json: bool) -> Option<Strin
             let (direction, kind) = message_parts(f.message);
             let name = fault_name(f.fault);
             let delay = match f.fault {
-                FaultKind::Delay(d) => Some(d),
+                FaultKind::Delay(d) | FaultKind::DelayOneWay(d) => Some(d),
                 _ => None,
             };
             let sent = match f.fault {

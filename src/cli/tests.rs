@@ -307,3 +307,17 @@ fn the_help_explains_the_escapes_in_sql_text() {
         assert!(HELP.contains(needle), "the help does not mention {needle}");
     }
 }
+
+#[test]
+fn a_one_way_delay_has_its_own_name_in_both_formats() {
+    let rule: Rule = "delay-one-way:backend:50ms".parse().unwrap();
+    assert!(HELP.contains("delay-one-way:<target>:<time>"));
+    assert_eq!(
+        rule.action(),
+        pg_faults::Action::delay_one_way(Duration::from_millis(50))
+    );
+    assert_eq!(
+        fault_name(FaultKind::DelayOneWay(Duration::from_millis(50))),
+        "delay_one_way"
+    );
+}

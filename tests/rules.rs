@@ -375,6 +375,143 @@ async fn a_delay_holds_the_message_and_the_other_direction_with_it() {
     assert_eq!(seen[0].fault, FaultKind::Delay(delay));
 }
 
+#[tokio::test]
+async fn a_one_way_delay_on_a_reply_lets_the_client_go_on() {
+    let (upstream, log, _server) = scripted_server().await;
+    let delay = Duration::from_millis(1000);
+    let rule = Rule::new(
+        Matcher::backend(BackendKind::CommandComplete).nth(1),
+        Action::delay_one_way(delay),
+    )
+    .unwrap();
+    let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+    let mut client = logged_in(addr).await;
+
+    let sent = Instant::now();
+    client.send(&query("COMMIT")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.send(&query("second")).await;
+    let first_reply = client.read_until_ready().await;
+    let reply_after = sent.elapsed();
+    let second_reply = client.read_until_ready().await;
+
+    // The held reply still comes first, whole, and after the wait.
+    assert!(reply_after >= delay, "reply after {reply_after:?}");
+    assert_eq!(first_reply[0].command_tag(), Some("COMMIT"));
+    assert_eq!(second_reply[0].command_tag(), Some("SELECT 1"));
+    // Meanwhile the server got the second query.
+    let second_seen = time_of(&log, "Query:second").duration_since(sent);
+    assert!(second_seen < delay, "held as well: {second_seen:?}");
+
+    client.send(&terminate()).await;
+    let stats = joined(proxy).await.unwrap();
+    assert_eq!((stats.faults, stats.cut), (1, false));
+    // The startup message, two queries, Terminate; the login, two replies.
+    assert_eq!((stats.frontend_frames, stats.backend_frames), (4, 7));
+    let seen = faults(drain(&mut events));
+    assert_eq!(seen[0].fault, FaultKind::DelayOneWay(delay));
+}
+
+#[tokio::test]
+async fn a_one_way_delay_on_a_query_lets_earlier_replies_through_and_keeps_the_order() {
+    let (upstream, log, _server) = scripted_server().await;
+    let delay = Duration::from_millis(1000);
+    let rule = Rule::new(
+        Matcher::frontend(FrontendKind::Query).nth(2),
+        Action::delay_one_way(delay),
+    )
+    .unwrap();
+    let (addr, _events, proxy) = proxy_with(upstream, |p| p.with_rule(rule)).await;
+    let mut client = logged_in(addr).await;
+
+    let sent = Instant::now();
+    // All in one write: the third query is already at the proxy when the
+    // second is held back, and must not overtake it.
+    let batch = [query("first"), query("second"), query("third")].concat();
+    client.send(&batch).await;
+    client.read_until_ready().await;
+    let first_after = sent.elapsed();
+    client.read_until_ready().await;
+    client.read_until_ready().await;
+    assert!(
+        first_after < delay,
+        "the first reply was held: {first_after:?}"
+    );
+    assert!(time_of(&log, "Query:second").duration_since(sent) >= delay);
+
+    client.send(&terminate()).await;
+    joined(proxy).await.unwrap();
+    assert_eq!(
+        labels(&log)[1..4],
+        ["Query:first", "Query:second", "Query:third"]
+    );
+}
+
+#[tokio::test]
+async fn one_way_delays_in_both_directions_run_side_by_side() {
+    let (upstream, log, _server) = scripted_server().await;
+    let delay = Duration::from_millis(600);
+    let rules = vec![
+        Rule::new(
+            Matcher::backend(BackendKind::CommandComplete).nth(1),
+            Action::delay_one_way(delay),
+        )
+        .unwrap(),
+        Rule::new(
+            Matcher::frontend(FrontendKind::Query).nth(2),
+            Action::delay_one_way(delay),
+        )
+        .unwrap(),
+    ];
+    let (addr, _events, proxy) = proxy_with(upstream, |p| p.with_rules(rules)).await;
+    let mut client = logged_in(addr).await;
+
+    let sent = Instant::now();
+    client
+        .send(&[query("first"), query("second")].concat())
+        .await;
+    client.read_until_ready().await;
+    client.read_until_ready().await;
+    let took = sent.elapsed();
+    assert!(time_of(&log, "Query:second").duration_since(sent) >= delay);
+    assert!(
+        took >= delay && took < 2 * delay,
+        "one after the other: {took:?}"
+    );
+
+    client.send(&terminate()).await;
+    assert_eq!(joined(proxy).await.unwrap().faults, 2);
+}
+
+#[tokio::test]
+async fn a_cut_on_the_other_direction_ends_a_one_way_delay() {
+    let (upstream, _log, _server) = scripted_server().await;
+    let rules = vec![
+        Rule::new(
+            Matcher::commit_complete(),
+            Action::delay_one_way(Duration::from_secs(3600)),
+        )
+        .unwrap(),
+        Rule::new(
+            Matcher::frontend(FrontendKind::Query).nth(2),
+            Action::CutBefore,
+        )
+        .unwrap(),
+    ];
+    let (addr, mut events, proxy) = proxy_with(upstream, |p| p.with_rules(rules)).await;
+    let mut client = logged_in(addr).await;
+
+    client.send(&query("COMMIT")).await;
+    // Once the delay is reported the reply is held.
+    while !matches!(events.recv().await, Some(Event::Fault(_))) {}
+    client.send(&query("second")).await;
+    // The held reply is lost with the connection.
+    assert!(client.read_to_cut().await.is_empty());
+    let stats = joined(proxy).await.unwrap();
+    assert!(stats.cut);
+    assert_eq!((stats.faults, stats.backend_frames), (2, 3));
+}
+
 /// A server that answers the startup message and then only listens. Its task
 /// returns every byte after the startup message, and whether the stream ended
 /// in order (false for a reset).

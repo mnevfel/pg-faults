@@ -7,7 +7,8 @@
 //!
 //! Both directions of a connection are served by one task. A rule therefore
 //! sees the whole conversation in order, with no locking, and a delay holds up
-//! both directions (see [`Action::Delay`](crate::Action::Delay)).
+//! both directions (see [`Action::Delay`](crate::Action::Delay)) unless it is
+//! one way ([`Action::DelayOneWay`](crate::Action::DelayOneWay)).
 
 use std::fmt;
 use std::io::{self, Read};
@@ -20,10 +21,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::time::Instant;
 
 use crate::event::{Event, EventSink};
 use crate::frame::{
-    BackendDecoder, DEFAULT_MAX_FRAME_LEN, FrameError, FrontendDecoder, FrontendFrame, StartupKind,
+    BackendDecoder, BackendMessage, DEFAULT_MAX_FRAME_LEN, FrameError, FrontendDecoder,
+    FrontendFrame, FrontendMessage, StartupKind,
 };
 use crate::rng::Rng;
 use crate::rule::Rule;
@@ -434,6 +437,49 @@ struct Delivered {
     cut: bool,
 }
 
+/// A message kept back by a one-way delay. Until it is over, its direction is
+/// not read, so nothing overtakes the message.
+struct Held<M> {
+    message: M,
+    until: Instant,
+}
+
+/// Reports the fault of a verdict that holds the message's own direction only,
+/// and returns when the message may go. `None` for every other verdict, which
+/// is then [`deliver`]'s to apply.
+fn hold_until(step: &mut Step, events: &EventSink, stats: &mut ConnectionStats) -> Option<Instant> {
+    if !step.one_way {
+        return None;
+    }
+    let wait = step.delay?;
+    if let Some(fault) = step.fault.take() {
+        stats.faults += 1;
+        events.emit(Event::Fault(fault));
+    }
+    let now = Instant::now();
+    // A wait too long for the clock is as good as a year.
+    Some(
+        now.checked_add(wait)
+            .unwrap_or(now + Duration::from_secs(31_536_000)),
+    )
+}
+
+/// Ends when the held message may go; never, when none is held.
+async fn released<M>(held: &Option<Held<M>>) {
+    match held {
+        Some(held) => tokio::time::sleep_until(held.until).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What woke the task of a connection.
+enum Woken {
+    ClientRead(io::Result<usize>),
+    ServerRead(io::Result<usize>),
+    ClientReleased,
+    ServerReleased,
+}
+
 /// Applies the engine's verdict on one message: reports the fault, waits if a
 /// delay was asked for, forwards the message, or the part of it that the verdict
 /// allows.
@@ -499,13 +545,29 @@ async fn serve_connection(
     let mut client_open = true;
     let mut stats = ConnectionStats::default();
 
+    let mut client_held: Option<Held<FrontendMessage>> = None;
+    let mut server_held: Option<Held<BackendMessage>> = None;
+
     // One task serves both directions, so the rules see the whole conversation
-    // in order without locking. `read` is cancel safe; every write and every
-    // delay happens in the branch body, outside the futures being raced.
+    // in order without locking. `read` and `released` are cancel safe; every
+    // write and every delay that holds both directions happens outside the
+    // futures being raced. A direction with a held message is not read, and its
+    // decoder keeps what had arrived behind that message.
     // A rule that cuts the connection leaves the loop with `stats.cut` set.
     'serve: loop {
-        tokio::select! {
-            read = client_rx.read(&mut client_buf), if client_open => {
+        let woken = tokio::select! {
+            read = client_rx.read(&mut client_buf), if client_open && client_held.is_none() => {
+                Woken::ClientRead(read)
+            }
+            read = server_rx.read(&mut server_buf), if server_held.is_none() => {
+                Woken::ServerRead(read)
+            }
+            () = released(&client_held) => Woken::ClientReleased,
+            () = released(&server_held) => Woken::ServerReleased,
+        };
+        let from_client = matches!(woken, Woken::ClientRead(_) | Woken::ClientReleased);
+        match woken {
+            Woken::ClientRead(read) => {
                 let n = match read {
                     Ok(n) => n,
                     Err(e) if is_disconnect(&e) => 0,
@@ -513,52 +575,16 @@ async fn serve_connection(
                 };
                 if n == 0 {
                     client_open = false;
-                    frontend
-                        .finish()
-                        .map_err(|error| ProxyError::Frame { direction: Direction::Frontend, error })?;
+                    frontend.finish().map_err(|error| ProxyError::Frame {
+                        direction: Direction::Frontend,
+                        error,
+                    })?;
                     let _ = server_tx.shutdown().await;
                     continue;
                 }
                 frontend.push(&client_buf[..n]);
-                loop {
-                    let frame = frontend
-                        .next_frame()
-                        .map_err(|error| ProxyError::Frame { direction: Direction::Frontend, error })?;
-                    let Some(frame) = frame else { break };
-                    let message = match frame {
-                        FrontendFrame::Startup(s) => {
-                            let written = if matches!(
-                                s.kind(),
-                                StartupKind::SslRequest | StartupKind::GssEncRequest
-                            ) {
-                                stats.declined_encryption_requests += 1;
-                                client_tx.write_all(b"N").await
-                            } else {
-                                stats.frontend_frames += 1;
-                                server_tx.write_all(s.raw()).await
-                            };
-                            if let Err(e) = written {
-                                return io_error(e).map(|()| stats);
-                            }
-                            continue;
-                        }
-                        FrontendFrame::Message(message) => message,
-                    };
-                    let step = session.frontend(&message);
-                    match deliver(step, message.raw(), &mut server_tx, &events, &mut stats).await {
-                        Ok(done) => {
-                            if done.forwarded {
-                                stats.frontend_frames += 1;
-                            }
-                            if done.cut {
-                                break 'serve;
-                            }
-                        }
-                        Err(e) => return io_error(e).map(|()| stats),
-                    }
-                }
             }
-            read = server_rx.read(&mut server_buf) => {
+            Woken::ServerRead(read) => {
                 let n = match read {
                     Ok(n) => n,
                     Err(e) if is_disconnect(&e) => 0,
@@ -568,30 +594,100 @@ async fn serve_connection(
                     // The server is gone, so nothing more can be delivered
                     // either way: end the connection and close the client
                     // socket instead of waiting for the client to hang up.
-                    backend
-                        .finish()
-                        .map_err(|error| ProxyError::Frame { direction: Direction::Backend, error })?;
+                    backend.finish().map_err(|error| ProxyError::Frame {
+                        direction: Direction::Backend,
+                        error,
+                    })?;
                     let _ = client_tx.shutdown().await;
                     break;
                 }
                 backend.push(&server_buf[..n]);
-                loop {
-                    let frame = backend
-                        .next_frame()
-                        .map_err(|error| ProxyError::Frame { direction: Direction::Backend, error })?;
-                    let Some(frame) = frame else { break };
-                    let step = session.backend(&frame);
-                    match deliver(step, frame.raw(), &mut client_tx, &events, &mut stats).await {
-                        Ok(done) => {
-                            if done.forwarded {
-                                stats.backend_frames += 1;
-                            }
-                            if done.cut {
-                                break 'serve;
-                            }
-                        }
-                        Err(e) => return io_error(e).map(|()| stats),
+            }
+            Woken::ClientReleased => {
+                if let Some(held) = client_held.take() {
+                    if let Err(e) = server_tx.write_all(held.message.raw()).await {
+                        return io_error(e).map(|()| stats);
                     }
+                    stats.frontend_frames += 1;
+                }
+            }
+            Woken::ServerReleased => {
+                if let Some(held) = server_held.take() {
+                    if let Err(e) = client_tx.write_all(held.message.raw()).await {
+                        return io_error(e).map(|()| stats);
+                    }
+                    stats.backend_frames += 1;
+                }
+            }
+        }
+
+        // Every complete frame of the direction that moved, up to one that is
+        // held back.
+        if from_client {
+            loop {
+                let frame = frontend.next_frame().map_err(|error| ProxyError::Frame {
+                    direction: Direction::Frontend,
+                    error,
+                })?;
+                let Some(frame) = frame else { break };
+                let message = match frame {
+                    FrontendFrame::Startup(s) => {
+                        let written = if matches!(
+                            s.kind(),
+                            StartupKind::SslRequest | StartupKind::GssEncRequest
+                        ) {
+                            stats.declined_encryption_requests += 1;
+                            client_tx.write_all(b"N").await
+                        } else {
+                            stats.frontend_frames += 1;
+                            server_tx.write_all(s.raw()).await
+                        };
+                        if let Err(e) = written {
+                            return io_error(e).map(|()| stats);
+                        }
+                        continue;
+                    }
+                    FrontendFrame::Message(message) => message,
+                };
+                let mut step = session.frontend(&message);
+                if let Some(until) = hold_until(&mut step, &events, &mut stats) {
+                    client_held = Some(Held { message, until });
+                    break;
+                }
+                match deliver(step, message.raw(), &mut server_tx, &events, &mut stats).await {
+                    Ok(done) => {
+                        if done.forwarded {
+                            stats.frontend_frames += 1;
+                        }
+                        if done.cut {
+                            break 'serve;
+                        }
+                    }
+                    Err(e) => return io_error(e).map(|()| stats),
+                }
+            }
+        } else {
+            loop {
+                let frame = backend.next_frame().map_err(|error| ProxyError::Frame {
+                    direction: Direction::Backend,
+                    error,
+                })?;
+                let Some(message) = frame else { break };
+                let mut step = session.backend(&message);
+                if let Some(until) = hold_until(&mut step, &events, &mut stats) {
+                    server_held = Some(Held { message, until });
+                    break;
+                }
+                match deliver(step, message.raw(), &mut client_tx, &events, &mut stats).await {
+                    Ok(done) => {
+                        if done.forwarded {
+                            stats.backend_frames += 1;
+                        }
+                        if done.cut {
+                            break 'serve;
+                        }
+                    }
+                    Err(e) => return io_error(e).map(|()| stats),
                 }
             }
         }
